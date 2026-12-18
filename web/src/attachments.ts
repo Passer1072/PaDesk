@@ -1,5 +1,6 @@
 import {ChevronLeft,ChevronRight,Trash2,X} from 'lucide'
 import {fileKind,safeName} from './files'
+import {inspectPhoto,makeThumb,photoLimit} from './photos'
 import {humanSize,type Device} from './types'
 import {box,btn,fileIcon,icon,identity,span,tag} from './ui'
 
@@ -70,6 +71,16 @@ export class Attachments {
   private all=new Map<string,Draft>()
   private target?:Device
   private list=box('draftList')
+  private pendingPhotos=new WeakMap<Element,()=>Promise<void>>()
+  private previewQueue=Promise.resolve()
+  private previews=new IntersectionObserver(rows=>{
+    for(const row of rows){
+      if(!row.isIntersecting)continue
+      this.previews.unobserve(row.target)
+      const draw=this.pendingPhotos.get(row.target)
+      if(draw)this.previewQueue=this.previewQueue.then(draw).catch(()=>{})
+    }
+  },{root:this.list,rootMargin:'0px 120px'})
   private previous=btn('上一页附件',ChevronLeft,()=>this.page(-1),'draftStep')
   private next=btn('下一页附件',ChevronRight,()=>this.page(1),'draftStep')
   private resize=new ResizeObserver(()=>this.measure())
@@ -156,6 +167,7 @@ export class Attachments {
     this.render()
   }
   destroy(){
+    this.previews.disconnect()
     this.resize.disconnect()
     this.select()
     for(const id of this.all.keys())this.clear(id)
@@ -195,6 +207,7 @@ export class Attachments {
   }
   private render(){
     const draft=this.active,d=this.target
+    this.previews.disconnect()
     this.list.replaceChildren()
     this.view.hidden=!draft?.items.length
     this.clearButton.hidden=this.count<2
@@ -212,12 +225,22 @@ export class Attachments {
     const kind=folder?'folder':fileKind(name)
     const thumb=box('draftThumb '+kind,icon(fileIcon(kind)))
     const f=files[0]
-    if(kind==='image'&&/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(name)&&size<=40000000){
-      const img=tag('img')
-      img.alt='';img.loading='lazy';img.decoding='async'
-      img.onerror=()=>img.remove()
-      img.src=item.url??=URL.createObjectURL(f)
-      thumb.append(img)
+    if(kind==='image'&&size<=photoLimit){
+      this.pendingPhotos.set(thumb,async()=>{
+        if(!thumb.isConnected)return
+        const header=await inspectPhoto(f)
+        if(!header||!thumb.isConnected)return
+        const img=tag('img')
+        img.alt='';img.decoding='async';img.draggable=false
+        img.onerror=()=>img.remove()
+        if(header.width*header.height>4_000_000||header.type==='image/gif'){
+          const encoded=await makeThumb(f)
+          if(!encoded||!thumb.isConnected)return
+          img.src='data:image/jpeg;base64,'+encoded
+        }else img.src=item.url??=URL.createObjectURL(f.slice(0,size,header.type))
+        thumb.append(img)
+      })
+      this.previews.observe(thumb)
     }
     const suffix=!folder&&name.match(/\.[A-Za-z0-9]{1,8}$/)?.[0]
     const title=tag('strong','',span('cut',suffix?name.slice(0,-suffix.length):name),suffix&&tag('bdi','',suffix))

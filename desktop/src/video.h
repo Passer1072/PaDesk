@@ -11,11 +11,35 @@ constexpr int videoMaxFps = 60;
 constexpr int videoMaxBytes = 2 * 1024 * 1024;
 struct VideoProfile {
     int width = 1920;
-    int fps = 30;
+    int fps = 60;
     int quality = 68;
     void clamp();
+    static bool supportsLevel(int level);
+    VideoProfile atLevel(int level) const;
     QSize fit(QSize source) const;
     int rate(QSize frame) const;
+};
+
+// A single capture is in flight. The next timer is armed on completion,
+// using an absolute deadline so a slow encode need not skip a full tick.
+class VideoPacer {
+public:
+    int begin(qint64 nowNs, int fps);
+    int delayMs(qint64 nowNs) const;
+private:
+    qint64 deadline = 0, interval = 0;
+};
+
+// Each feedback message contains the decoder output and drops for one
+// interval. Pair adjacent intervals before changing the encoder configuration.
+class VideoFeedback {
+public:
+    bool report(qint64 nowMs, int rttMs, int sent, int decoded, int dropped);
+    int penalty() const { return tier; }
+private:
+    qint64 previous = -1;
+    int tier = 0, stable = 0, floorRtt = 0;
+    int sentFrames = 0, decodedFrames = 0, droppedFrames = 0, samples = 0;
 };
 struct AccessUnit {
     QByteArray bytes;

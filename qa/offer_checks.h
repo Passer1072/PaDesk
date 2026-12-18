@@ -164,7 +164,7 @@ void run() {
                 for (auto *client:{&source,&sink}) {
                     auto *title=locate(client->item("messageHistory"),filename,"text");
                     geometry(title,client->label+" filename "+suffix);
-                    geometry(client->find("more_"+mid),client->label+" menu "+suffix);
+                    geometry(client->find("attachmentTitle_"+mid),client->label+" menu target "+suffix);
                 }
                 geometry(source.find("toggleTransfer_"+tid),"pause "+suffix);
                 geometry(source.find(cancel),"cancel "+suffix);
@@ -240,7 +240,15 @@ void run() {
         privateByDefault();
         check(sink.transfer(tid).isEmpty() && sibling.transfer(tid).isEmpty(),"unexpected download before user tap");
         settle(sink,accept);
-        sink.click(accept);
+        if (immediate) {
+            // Inert bytes with an .exe suffix must never be automatically launched.
+            sink.click("attachmentTitle_"+mid,Qt::RightButton);
+            await([&]{return sink.find("quoteMessage");},"file context menu");
+            check(sink.transfer(tid).isEmpty(),"right click consented to a download");
+            sink.esc();
+            sink.click("attachmentTitle_"+mid);
+            check(!sink.find("quoteMessage") && !sink.find("closeImagePreview"),"file tap opened actions or viewer");
+        } else sink.click(accept);
         await([&]{
             const auto task=sending(), received=sink.transfer(tid);
             if (received["state"]=="failed" || task["state"]=="failed")

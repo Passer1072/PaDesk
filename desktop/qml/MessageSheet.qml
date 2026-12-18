@@ -59,6 +59,13 @@ Sheet {
             onClicked: menu.act(m => desk.download(m.id))
         }
         OptionRow {
+            text: "查看大图"
+            visible: Theme.localPhoto(menu.message)
+            width: parent.width
+            glyph: "image"
+            onClicked: menu.act(m => menu.host.primaryAttachment(m))
+        }
+        OptionRow {
             text: "打开本地文件"
             visible: !!menu.message.localPath && !menu.message.retracted
             width: parent.width

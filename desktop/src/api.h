@@ -14,6 +14,10 @@ struct Response {
     QJsonObject json;
     bool noRtcRoute = false;
     bool ok() const { return status >= 200 && status < 300 && error.isEmpty(); }
+    bool gatewayUnavailable() const {
+        return status == 502 || status == 503 || status == 504 ||
+               (status >= 520 && status <= 526) || status == 530;
+    }
     bool retryable() const { return status == 0 || status == 408 || status == 429 || (status >= 500 && status <= 504); }
 };
 
@@ -50,11 +54,12 @@ signals:
     void sessionReset();
 private:
     friend class Desk;
+    void probeHealth(Callback done);
     void fallbackFile(const QString &id, qint64 size, const QByteArray &body,
                       const QByteArray &sha, Callback done);
     void request(const QUrl &origin, const QByteArray &method, const QString &path,
                  const QByteArray &body, const QByteArray &sha, bool binary, Callback done,
-                 bool probe = false);
+                 int probeTimeoutMs = 0);
     QNetworkAccessManager m_net, m_lan;
     QUrl m_fastArchive;
     QElapsedTimer m_lastProbe;

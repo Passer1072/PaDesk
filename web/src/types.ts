@@ -27,7 +27,7 @@ export interface Message {
 }
 export interface Conversation {device_id:Id; latest_id:string|null; latest_seq:number; latest_at:number; unread:number; pinned:boolean}
 export interface Entry {path:string; size:number; sha256:string; dir:boolean}
-export interface Manifest {id:Id; key:string; name:string; size:number; entries:Entry[]}
+export interface Manifest {id:Id; key:string; name:string; size:number; entries:Entry[]; thumb?:string}
 export type Kind='text'|'file'|'folder'|'image'|'video'|'voice'
 export interface Body {
   v:1; id:Id; from:Id; to:Id; kind:Kind; text:string

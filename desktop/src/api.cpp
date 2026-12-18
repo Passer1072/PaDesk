@@ -37,7 +37,14 @@ bool pinned(QNetworkReply *reply) {
     const auto leaf = reply->sslConfiguration().peerCertificate();
     return !leaf.isNull() && lanPin.size() == 32 && leaf.digest(QCryptographicHash::Sha256) == lanPin;
 }
-QString errorMessage(int status, const QJsonObject &object) {
+QString errorMessage(const Response &response, bool tunnelOffline) {
+    const int status = response.status;
+    const auto &object = response.json;
+    if (tunnelOffline) return QStringLiteral("公网隧道已断开（Cloudflare 1033），请检查服务器网络和隧道。");
+    if (status == 525 || status == 526)
+        return QStringLiteral("网关与核心的安全连接失败（HTTP %1），请检查服务器证书。").arg(status);
+    if (response.gatewayUnavailable() && object.isEmpty())
+        return QStringLiteral("网关暂时无法连接核心（HTTP %1），请稍后重试。").arg(status);
     const QString code = object["error"].toString();
     if (code.contains("quota")) return QStringLiteral("核心存储配额不足，请先清理文件。");
     if (code.contains("revoked")) return QStringLiteral("这台设备的授权已被撤销。");
@@ -51,8 +58,11 @@ QString errorMessage(int status, const QJsonObject &object) {
     case 409: return QStringLiteral("记录冲突，请刷新后重试。");
     case 413: return QStringLiteral("内容超过服务器允许的大小。");
     case 429: return QStringLiteral("请求过于频繁，请稍后重试。");
+    case 503:
+        if (code.contains("upgrad")) return QStringLiteral("核心正在升级，请稍后重试。");
+        return QStringLiteral("核心服务暂时不可用（HTTP 503），请稍后重试。");
     case 507: return QStringLiteral("核心存储空间不足。");
-    default: return status >= 500 ? QStringLiteral("核心服务暂时不可用。")
+    default: return status >= 500 ? QStringLiteral("核心服务暂时不可用（HTTP %1）。").arg(status)
                                  : QStringLiteral("无法连接核心，请检查网络或证书。");
     }
 }
@@ -134,6 +144,9 @@ void Api::logout() {
     if (!m_token.isEmpty()) post("/auth/logout", {}, [](Response) {});
     reset();
 }
+void Api::probeHealth(Callback done) {
+    request(m_origin, "GET", "/health", {}, {}, false, std::move(done), 6000);
+}
 void Api::get(const QString &path, Callback done) {
     request(m_origin, "GET", path, {}, {}, false, std::move(done));
 }
@@ -168,7 +181,7 @@ void Api::probeArchive() {
                 return;
             }
             if (m_fastArchive.isEmpty() || candidate == lanServer) m_fastArchive = candidate;
-        }, true);
+        }, 1800);
     }
     if (!retained) m_fastArchive.clear();
 }
@@ -240,7 +253,8 @@ void Api::fallbackFile(const QString &id, qint64 size, const QByteArray &body,
     });
 }
 void Api::request(const QUrl &origin, const QByteArray &method, const QString &path,
-                  const QByteArray &body, const QByteArray &sha, bool binary, Callback done, bool probe) {
+                  const QByteArray &body, const QByteArray &sha, bool binary, Callback done, int probeTimeoutMs) {
+    const bool probe = probeTimeoutMs > 0;
     static const QRegularExpression smallRoute(QStringLiteral("\\A/transfers/([0-9a-f-]{36})/fallback\\z"));
     const bool small = binary && isId(smallRoute.match(path).captured(1)) &&
         ((method == "PUT" && body.size() > 40 && body.size() <= 2000040 && sha.size() == 64) ||
@@ -263,7 +277,7 @@ void Api::request(const QUrl &origin, const QByteArray &method, const QString &p
     req.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
     req.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    req.setTransferTimeout(probe ? 1600 : binary ? 90000 : 25000);
+    req.setTransferTimeout(probe ? probeTimeoutMs : binary ? 90000 : 25000);
     req.setRawHeader("Accept", binary ? "application/octet-stream, application/json" : "application/json");
     req.setRawHeader("Cache-Control", "no-store");
     if (!probe && !m_token.isEmpty()) req.setRawHeader("Authorization", "Bearer " + m_token);
@@ -274,7 +288,7 @@ void Api::request(const QUrl &origin, const QByteArray &method, const QString &p
     QNetworkReply *reply = method == "GET" ? manager.get(req)
         : method == "POST" ? manager.post(req, body)
         : method == "PUT" ? manager.put(req, body) : manager.deleteResource(req);
-    if (probe) QTimer::singleShot(1800,reply,[reply] { if (reply->isRunning()) reply->abort(); });
+    if (probe) QTimer::singleShot(probeTimeoutMs,reply,[reply] { if (reply->isRunning()) reply->abort(); });
     const quint64 generation = m_generation;
     const bool authorized = !probe && !m_token.isEmpty();
     if (path == "/auth/logout") reply->setProperty("signout", true);
@@ -331,10 +345,14 @@ void Api::request(const QUrl &origin, const QByteArray &method, const QString &p
                 if (answer.ok() && !doc.isObject() && !binary)
                     answer.error = QStringLiteral("核心返回了无效数据。");
             }
-            if (!answer.ok() || reply->error() != QNetworkReply::NoError)
-                if (answer.error.isEmpty()) answer.error = errorMessage(answer.status, answer.json);
+            if ((!answer.ok() || reply->error() != QNetworkReply::NoError) && answer.error.isEmpty()) {
+                // Never echo HTML, raw upstream text or request IDs into the login page.
+                const bool tunnelOffline = answer.status == 530 && !reply->rawHeader("CF-Ray").isEmpty()
+                    && buffer->size() <= 96 && buffer->trimmed() == "error code: 1033";
+                answer.error = errorMessage(answer, tunnelOffline);
+            }
         }
-        if (!probe) emit connectivityChanged(answer.status > 0);
+        if (!probe) emit connectivityChanged(answer.status > 0 && !answer.gatewayUnavailable());
         const bool expired = authorized && answer.status == 401;
         done(std::move(answer));
         if (expired && generation == m_generation) emit sessionExpired();

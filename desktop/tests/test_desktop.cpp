@@ -12,11 +12,13 @@
 #include <QSettings>
 #include <QSqlQuery>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest>
 #include <sodium.h>
 #include "rtc_loopback.h"
 #include "remote_cases.h"
+#include "home_loopback.h"
 #include "cloud_cases.h"
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -45,6 +47,25 @@ QJsonObject fakeRoot(const QString &name, qint64 size) {
             {"key", QString::fromLatin1(randomBytes(32).toBase64())},
             {"entries", QJsonArray{QJsonObject{{"path", name}, {"dir", false}, {"size", size},
                                                 {"sha256", QString(64, '0')}}}}};
+}
+// An isolated loopback gateway for response and retry tests. No external origin is used.
+void gatewayRespond(QTcpSocket *s, int code, const QByteArray &body, bool edge = true) {
+    s->write("HTTP/1.1 " + QByteArray::number(code) + " Fixture\r\nConnection: close\r\n" +
+             (edge ? "CF-Ray: fixture\r\n" : "") + "Content-Length: " + QByteArray::number(body.size()) +
+             "\r\n\r\n" + body);
+    s->disconnectFromHost();
+}
+void gatewayRequests(QTcpServer &server, std::function<void(QTcpSocket *, QByteArray, bool)> handle) {
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server, handle] {
+        while (auto *s = server.nextPendingConnection()) {
+            QObject::connect(s, &QTcpSocket::disconnected, s, &QObject::deleteLater);
+            QObject::connect(s, &QTcpSocket::readyRead, s, [s, handle] {
+                if (!s->peek(16384).contains("\r\n\r\n")) return;
+                const auto request = s->readAll();
+                handle(s, request.split('\r').first(), request.toLower().contains("\r\nauthorization:"));
+            });
+        }
+    });
 }
 struct TestCore {
     QProcess child;
@@ -313,6 +334,43 @@ private slots:
         QVERIFY(store.erase("message", id));
         QVERIFY(store.get("message", id).isEmpty());
     }
+    void gatewayErrors() {
+        struct Sample { int code; QByteArray body; bool edge; bool online; QString message; };
+        const QList<Sample> cases{
+            {530, "error code: 1033\n", true, false, "Cloudflare 1033"},
+            {530, "<html>unexpected 1033</html>", true, false, "HTTP 530"},
+            {530, "error code: 1033", false, false, "HTTP 530"},
+            {502, "<html>unexpected upstream error</html>", true, false, "HTTP 502"},
+            {504, "timeout", true, false, "HTTP 504"},
+            {507, "{}", false, true, QStringLiteral("存储空间不足")},
+            {401, "{}", true, true, QStringLiteral("会话已过期")},
+            {200, R"({"ok":true,"version":1})", true, true, {}}
+        };
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+        Api api;
+        api.setServer("http://127.0.0.1:" + QString::number(server.serverPort()));
+        QSignalSpy connectivity(&api, &Api::connectivityChanged);
+        int sent = 0;
+        gatewayRequests(server, [&](QTcpSocket *s, QByteArray line, bool auth) {
+            QVERIFY(line.startsWith("GET /v1/health ") && !auth);
+            QVERIFY(sent < cases.size());
+            const auto &sample = cases.at(sent++);
+            gatewayRespond(s, sample.code, sample.body, sample.edge);
+        });
+        QList<Response> received;
+        for (const auto &sample : cases) {
+            api.get("/health", [&](Response r) { received.append(r); });
+            QTRY_COMPARE_WITH_TIMEOUT(received.size(), 1, 4000);
+            const auto reply = received.takeFirst();
+            QCOMPARE(reply.status, sample.code);
+            QCOMPARE(reply.ok(), sample.code == 200);
+            QVERIFY(!reply.error.contains("unexpected"));
+            QVERIFY(sample.message.isEmpty() ? reply.error.isEmpty() : reply.error.contains(sample.message));
+            QCOMPARE(connectivity.count(), 1);
+            QCOMPARE(connectivity.takeFirst().first().toBool(), sample.online);
+        }
+    }
     void loginOptions() {
         QTemporaryDir dir(temporaryName());
         QVERIFY(dir.isValid());
@@ -396,6 +454,49 @@ private slots:
         folder["entries"] = QJsonArray{QJsonObject{{"path", "folder/../../x"}, {"size", 0},
             {"sha256", QString(64, '0')}, {"dir", false}}};
         QVERIFY(!Files::parse(folder));
+    }
+    void imageAttachments() {
+        QTemporaryDir dir(temporaryName());
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath(QStringLiteral("样图.png"));
+        QImage image(1536, 768, QImage::Format_RGB32);
+        image.fill(QColor("#357fce"));
+        image.setText("Comment", "fixture-only metadata");
+        QVERIFY(image.save(path));
+        const auto bytes = readBytes(path);
+        const auto first = Files::scan(path, newId());
+        QVERIFY(first);
+        QVERIFY(!first.value.thumb.isEmpty() && first.value.thumb.size() <= 16384);
+        QVERIFY(!first.value.thumb.contains("fixture-only"));
+        const auto decoded = QImage::fromData(first.value.thumb, "JPEG");
+        QCOMPARE(decoded.size(), QSize(384, 192));
+        auto wire = first.value.toJson();
+        const auto incoming = Files::parse(wire);
+        QVERIFY(incoming);
+        QCOMPARE(incoming.value.thumb, first.value.thumb);
+        QVERIFY(Files::inlineThumbnail(incoming.value).startsWith("data:image/jpeg;base64,"));
+        QCOMPARE(Files::verifiedImage(path, incoming.value).value, bytes);
+        QByteArray changed = bytes;
+        changed[changed.size() / 2] ^= 1;
+        QVERIFY(writeBytes(path, changed));
+        QVERIFY(!Files::verifiedImage(path, incoming.value));
+        for (const QString &bad : {QStringLiteral("https://example.invalid/no-image"), QString(22000, 'A'),
+                                   QStringLiteral("/9j/+Q=="), QStringLiteral("AA==")}) {
+            wire["thumb"] = bad;
+            const auto legacy = Files::parse(wire);
+            QVERIFY(legacy);
+            QVERIFY(Files::inlineThumbnail(legacy.value).isEmpty());
+        }
+        wire.remove("thumb");
+        const auto legacy = Files::parse(wire);
+        QVERIFY(legacy && Files::inlineThumbnail(legacy.value).isEmpty());
+        const auto other = dir.filePath("report.exe");
+        QVERIFY(writeBytes(other, bytes));
+        const auto file = Files::scan(other, newId());
+        QVERIFY(file && file.value.thumb.isEmpty());
+        QVERIFY(!Files::verifiedImage(other, file.value));
+        const auto folder = Files::scan(dir.path(), newId());
+        QVERIFY(folder && folder.value.folder() && folder.value.thumb.isEmpty());
     }
     void sparseBoundary() {
         QTemporaryDir dir(temporaryName());
@@ -496,6 +597,11 @@ private slots:
         QCOMPARE(QFileInfo(result.value).size(), 0);
     }
     void remoteFrames() { frameChecks(); }
+    void remoteVideo() { videoChecks(); }
+    void remotePatches() { patchChecks(); }
+#ifdef PADESK_HAS_RTC
+    void remoteHome() { homeLoopbackChecks(); }
+#endif
     void remoteInput() { inputChecks(); }
     void remoteSignals() { secureSignalChecks(); }
     void qmlLaunch() {
@@ -773,6 +879,52 @@ void DesktopTests::runCore(Scenario scenario) {
         QTRY_VERIFY_WITH_TIMEOUT(!offline.busy() && !offline.restoringLogin(), 12000);
         QTest::qWait(2200);
         QVERIFY(attempts == 1 && !offline.authenticated() && offline.hasSavedLogin(origin, account));
+        // The same isolated server comes back after a gateway outage. Only anonymous
+        // health checks are allowed until this launch verifies the saved identity again.
+        int checks = 0, validations = 0;
+        QPointer<QTcpSocket> ready;
+        QTcpServer gateway;
+        QVERIFY(gateway.listen(QHostAddress::LocalHost, address.section(':', 1).toUShort()));
+        gatewayRequests(gateway, [&](QTcpSocket *s, QByteArray line, bool auth) {
+            if (line.startsWith("GET /v1/auth/me ")) {
+                QVERIFY(auth);
+                ++validations;
+                gatewayRespond(s, 530, "error code: 1033\n");
+                return;
+            }
+            QVERIFY(line.startsWith("GET /v1/health ") && !auth);
+            if (++checks == 1) gatewayRespond(s, 200, R"({"ok":true,"version":1,"upgrading":true})");
+            else ready = s;
+        });
+        {
+            Desk cancelled(primary);
+            RemoteHarness::install(cancelled.remote());
+            QTRY_VERIFY_WITH_TIMEOUT(cancelled.errorText().contains("1033"), 5000);
+            QVERIFY(cancelled.restoringLogin() && !cancelled.online());
+            cancelled.cancelLogin();
+            QVERIFY(!cancelled.busy() && cancelled.hasSavedLogin(origin, account));
+            cancelled.login(origin, account, {}, "primary");
+            QTRY_VERIFY_WITH_TIMEOUT(!cancelled.busy() && cancelled.errorText().contains("1033"), 5000);
+            QTest::qWait(4500);
+            QVERIFY(validations == 2 && checks == 0 && !cancelled.authenticated());
+        }
+        {
+            Desk recovering(primary);
+            RemoteHarness::install(recovering.remote());
+            QTRY_VERIFY_WITH_TIMEOUT(recovering.restoringLogin() && recovering.errorText().contains("1033"), 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(!ready.isNull(), 16000);
+            QVERIFY(validations == 3 && checks == 2 && !recovering.authenticated());
+            gateway.close();
+            core.child.start(executable, QStringList{});
+            QVERIFY(core.child.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(available(), 3000);
+            socket.abort();
+            QVERIFY(ready);
+            gatewayRespond(ready, 200, R"({"ok":true,"version":1})");
+            QTRY_VERIFY_WITH_TIMEOUT(recovering.authenticated(), 8000);
+            QVERIFY(!recovering.restoringLogin() && recovering.errorText().isEmpty());
+            QVERIFY(recovering.hasSavedLogin(origin, account) && recovering.online());
+        }
         offline.setAutoLogin(false);
         QVERIFY(offline.rememberMe() && !offline.autoLogin());
         return;

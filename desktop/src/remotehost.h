@@ -23,6 +23,7 @@ public:
     virtual ~Host() = default;
     virtual bool begin(const QString &peer, bool control, std::function<void()> interrupt) = 0;
     virtual bool healthy() const = 0;
+    virtual void showHomeRelay() {}
     virtual bool apply(const Input &input) = 0;
     virtual std::shared_ptr<Source> source() const = 0;
     virtual void close() = 0;

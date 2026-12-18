@@ -3,7 +3,7 @@
 param(
     [string]$Core = $env:PADESK_TEST_CORE,
     [string]$AccountLibrary = $env:PADESK_ACCOUNT_LIBRARY,
-    [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\build\qa-028-offers'),
+    [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\build\qa-029\full'),
     [switch]$SkipBuild,
     [switch]$NoRtc,
     [string]$QtRoot = (Join-Path $PSScriptRoot '..\vendor\Qt'),

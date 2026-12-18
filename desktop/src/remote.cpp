@@ -48,15 +48,32 @@ Remote::Remote(Desk *desk) : QObject(desk), m_desk(desk), m_buffer(std::make_sha
         m_seen.clear();
         finish({}, false);
     });
-    connect(&m_transport, &RemoteTransport::closed, this, [this] { finish(lost); });
+    connect(&m_home, &RemoteHome::closed, this, [this] {
+        finish(QStringLiteral("PaCore 中转连接已中断。"));
+    });
+    connect(&m_home, &RemoteHome::authenticated, this, &Remote::onOpened);
+    connect(&m_home, &RemoteHome::input, this, &Remote::onControl);
+    connect(&m_transport, &RemoteTransport::closed, this, [this] {
+        if (m_homeSelected) return;
+        // A failed initial negotiation may still be followed by the viewer's
+        // authenticated home request. An active session always ends immediately.
+        if (m_state == "connecting" && m_host && m_accepted && m_offerHome && m_clock.elapsed() < m_homeUntil) {
+            m_directFailed = true;
+            m_deadline = qMin(m_deadline, m_homeUntil);
+            return;
+        }
+        finish(lost);
+    });
     connect(&m_transport, &RemoteTransport::localDescription, this, [this](const QString &sdp) {
-        if (m_state != "connecting" || !m_accepted) return;
+        if (m_state != "connecting" || !m_accepted || m_homeSelected || m_directFailed) return;
         signalPeer(m_role == "viewer" ? "offer" : "answer", {{"sdp", sdp}});
     });
     connect(&m_transport, &RemoteTransport::localCandidates, this, [this](const QJsonObject &batch) {
         if (m_trickle && m_accepted && m_state == "connecting") signalPeer("ice", batch);
     });
-    connect(&m_transport, &RemoteTransport::opened, this, &Remote::onOpened);
+    connect(&m_transport, &RemoteTransport::opened, this, [this] {
+        if (!m_homeSelected && !m_directFailed) onOpened();
+    });
     connect(&m_transport, &RemoteTransport::input, this, &Remote::onControl);
     connect(&m_transport, &RemoteTransport::fragment, this, &Remote::onFragment);
     connect(&m_transport, &RemoteTransport::videoFrame, this, &Remote::onVideo);
@@ -81,6 +98,7 @@ Remote::~Remote() {
     m_input.close();
     if (m_host) m_host->close();
     m_transport.close();
+    m_home.close();
     m_videoThread.quit();
     m_videoThread.wait();
 }
@@ -103,6 +121,9 @@ void Remote::identify(const QString &id, const QString &session, const QString &
     m_reason.clear();
     m_profile = {}; m_videoProfile = {};
     m_video = m_offerVideo = m_trickle = false;
+    m_offerHome = m_homeSelected = m_directFailed = false;
+    m_homeGrant.clear();
+    m_homeUntil = 0;
     m_earlyIce.clear();
     m_accepted = false; m_hasOffer = false;
 }
@@ -153,12 +174,19 @@ void Remote::respond(bool accept, bool allowControl) {
     m_accepted = true;
     transition("connecting", 35);
     m_video = m_offerVideo && Screen::VideoEncoder::supported();
-    signalPeer("accept", {{"control", m_control}, {"format", m_video ? "h264-rtp-v1" : "jpeg-v1"},
-                          {"trickle", m_trickle}});
+    QJsonObject approval{{"control", m_control}, {"format", m_video ? "h264-rtp-v1" : "jpeg-v1"},
+                         {"trickle", m_trickle}};
+    if (m_offerHome) {
+        approval.insert("home", true);
+        m_homeGrant = newId();
+        // The viewer decides by 12s. Allow a short margin for signalling.
+        m_homeUntil = m_clock.elapsed() + 16000;
+    }
+    signalPeer("accept", approval);
 }
 void Remote::signalPeer(const QString &type, QJsonObject detail) {
     if (!ownPeer(m_peer) || !isId(m_sid)) return;
-    const auto id = newId();
+    const auto id = type == "accept" && !m_homeGrant.isEmpty() ? m_homeGrant : newId();
     detail["v"] = 1;
     detail["kind"] = "remote";
     detail["id"] = id;
@@ -174,6 +202,7 @@ void Remote::signalPeer(const QString &type, QJsonObject detail) {
     }
     m_desk->m_api.post("/sessions", {{"id", id}, {"kind", "remote"}, {"to", m_peer},
         {"payload", QString::fromLatin1(box.value)}}, [this, sid = m_sid, type](Response r) {
+        if (m_homeSelected && (type == "answer" || type == "ice")) return;
         if (!r.ok() && m_sid == sid && type != "end" && type != "reject") finish(r.error, false);
     });
 }
@@ -209,6 +238,7 @@ void Remote::onSignal(const QJsonObject &payload) {
             !payload["formats"].toArray().contains("jpeg-v1")) return;
         m_seen.insert(sid, m_clock.elapsed());
         identify(from, sid, "host", payload["control"].toBool());
+        m_offerHome = payload["home"].toBool();
         m_trickle = payload["trickle"].toBool();
         m_offerVideo = RemoteTransport::supportsVideo() && payload["formats"].toArray().contains("h264-rtp-v1");
         const auto left = payload["at"].toInteger() + 45 - QDateTime::currentSecsSinceEpoch();
@@ -219,6 +249,8 @@ void Remote::onSignal(const QJsonObject &payload) {
     if (type == "end") return finish(QStringLiteral("对方已结束共享。"), false);
     if (type == "reject") return finish(QStringLiteral("对方拒绝了本次连接。"), false);
     if (m_clock.elapsed() > m_deadline && m_deadline) return finish(QStringLiteral("远程请求已超时。"));
+    if (type == "home") return connectHome(payload);
+    if (m_homeSelected || m_directFailed) return;
     if (type == "accept" && m_state == "requesting" && m_role == "viewer") {
         m_trickle = payload["trickle"].toBool();
         m_video = m_offerVideo && payload["format"] == "h264-rtp-v1";
@@ -247,8 +279,31 @@ void Remote::connectSession(const QString &offer) {
     const auto pending = std::exchange(m_earlyIce, {});
     for (const auto &batch : pending) m_transport.addCandidates(batch);
 }
+void Remote::connectHome(const QJsonObject &payload) {
+    if (m_state != "connecting" || m_role != "host" || !m_host || !m_accepted || !m_offerHome ||
+        m_homeSelected || m_clock.elapsed() > m_homeUntil || payload["grant"] != m_homeGrant) return;
+    if (!m_host->healthy()) return finish(protectedDesktop);
+    auto key = unbase64(payload["key"].toString());
+    if (key.size() != 32) {
+        wipe(key);
+        return finish(lost);
+    }
+    // The peer identity, sid, approval id and sealed key have all been
+    // verified. Commit to exactly one path before any asynchronous work.
+    m_homeSelected = true;
+    m_transport.close();
+    m_earlyIce.clear();
+    m_trickle = m_video = m_offerVideo = false;
+    m_profile = {960, 5, 55};
+    m_host->showHomeRelay();
+    transition("connecting", 25);
+    m_home.start([this](const QJsonObject &offer, Api::Callback callback) {
+        m_desk->m_api.post("/rtc/offer", offer, std::move(callback));
+    }, loopback(), m_sid, m_homeGrant, m_peer, std::move(key));
+}
 void Remote::onOpened() {
     if (!m_accepted || m_state != "connecting" || !ownPeer(m_peer)) return finish(denied, false);
+    if (m_deadline && m_clock.elapsed() >= m_deadline) return finish(QStringLiteral("远程请求已超时。"));
     if (m_role == "host" && (!m_host || !m_host->healthy())) return finish(protectedDesktop);
     m_lastPacket = m_lastAuth = m_lastStats = m_clock.elapsed();
     m_lastPing = m_lastStats - 2000;
@@ -328,10 +383,17 @@ void Remote::finish(const QString &reason, bool notify) {
     m_input.close();
     if (m_host) { m_host->close(); m_host.reset(); }
     if (notify && !m_sid.isEmpty()) {
-        if (m_state == "active") m_transport.sendControl({{"t", "end"}});
+        if (m_state == "active") {
+            if (m_homeSelected) m_home.sendControl({{"t", "end"}});
+            else m_transport.sendControl({{"t", "end"}});
+        }
         signalPeer("end");
     }
     m_transport.close();
+    m_home.close();
+    m_homeSelected = m_offerHome = m_directFailed = false;
+    m_homeUntil = 0;
+    m_homeGrant.clear();
     clearVideo();
     m_assembler.clear();
     m_role.clear(); m_sid.clear(); m_peer.clear(); m_name.clear(); m_fingerprint.clear();
@@ -346,6 +408,10 @@ void Remote::finish(const QString &reason, bool notify) {
 
 void Remote::sendControl(const QJsonObject &payload, bool movement) {
     if (m_state != "active") return;
+    if (m_homeSelected) {
+        if (movement || !m_home.sendControl(payload)) finish(lost, false);
+        return;
+    }
     if (!m_transport.sendControl(payload, movement) && !movement) finish(lost, false);
 }
 void Remote::onControl(const QJsonObject &data, bool movement) {
@@ -422,7 +488,8 @@ void Remote::setQuality(int width, int fps, int quality) {
     if (m_video) {
         m_videoProfile = {width, fps, quality};
         m_videoProfile.clamp();
-        m_penalty = m_slow = m_stable = 0;
+        m_videoFeedback = {};
+        m_recentSent = 0;
         if (m_state == "active" && m_role == "viewer")
             sendControl({{"t", "quality"}, {"width", m_videoProfile.width}, {"fps", m_videoProfile.fps},
                          {"quality", m_videoProfile.quality}});
@@ -431,13 +498,39 @@ void Remote::setQuality(int width, int fps, int quality) {
     }
     m_profile = {width, fps, quality};
     m_profile.clamp();
+    if (m_homeSelected) {
+        m_profile.width = qMin(1280, m_profile.width);
+        m_profile.fps = qMin(6, m_profile.fps);
+        m_profile.quality = qMin(70, m_profile.quality);
+    }
     if (m_state == "active" && m_role == "viewer") {
         sendControl({{"t", "quality"}, {"width", m_profile.width}, {"fps", m_profile.fps},
                      {"quality", m_profile.quality}});
-    } else if (m_capture.isActive()) m_capture.setInterval(1000 / m_profile.fps);
+    } else if (m_capture.isActive()) m_capture.setInterval((1000 + m_profile.fps - 1) / m_profile.fps);
+}
+void Remote::captureHome() {
+    if (m_encoding || m_state != "active" || !m_host || !m_home.writable()) return;
+    if (!m_host->healthy()) return finish(protectedDesktop);
+    const auto source = m_host->source();
+    if (!source) return finish(protectedDesktop);
+    m_encoding = true;
+    m_desk->worker([source, previous = m_home.previous(), profile = m_profile] {
+        const auto frame = source->next();
+        if (!frame) return Result<Screen::Patch>::fail(frame.error);
+        return Screen::makePatch(frame.value, previous, profile);
+    }, [this, sid = m_sid](const Result<Screen::Patch> &result) {
+        if (sid != m_sid || m_state != "active" || !m_homeSelected) return;
+        m_encoding = false;
+        if (!result) return finish(result.error);
+        if (!m_host || !m_host->healthy()) return finish(protectedDesktop);
+        const auto status = m_home.sendPatch(result.value);
+        if (status == RemoteHome::Delivery::Failed) return finish(lost);
+        if (status == RemoteHome::Delivery::Sent) ++m_frames;
+    });
 }
 void Remote::capture() {
     if (m_video) return captureVideo();
+    if (m_homeSelected) return captureHome();
     if (m_encoding || m_state != "active" || !m_host || !m_transport.writable()) return;
     if (!m_host->healthy()) return finish(protectedDesktop);
     const auto source = m_host->source();

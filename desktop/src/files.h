@@ -26,6 +26,7 @@ struct Manifest {
     qint64 size = 0;
     QList<Entry> entries;
     QList<QByteArray> chunkHashes; // local snapshot only
+    QByteArray thumb; // optional 16 KiB JPEG inside the encrypted manifest, never a URL
     bool folder() const;
     int count() const;
     qint64 chunkBytes(int index) const;
@@ -39,6 +40,8 @@ bool safeToOpen(const QString &path);
 QString prettySize(qint64 bytes);
 QString fileKind(const QString &path, bool folder);
 QString thumbnail(const QString &path);
+QString inlineThumbnail(const Manifest &manifest);
+Result<QByteArray> verifiedImage(const QString &path, const Manifest &manifest);
 Result<Manifest> parse(const QJsonObject &manifest, bool local = false);
 Result<Manifest> scan(const QString &absolute, const QString &id, const Stop &stop = {});
 Result<QByteArray> readEncrypted(const Manifest &manifest, const QString &source, int index,

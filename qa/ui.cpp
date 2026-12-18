@@ -560,6 +560,7 @@ void pair(LocalCore &core, Client &owner, Client &other, const QString &peerName
 #include "quota_checks.h"
 #include "release_checks.h"
 #include "offer_checks.h"
+#include "image_checks.h"
 
 class Interaction : public QObject {
     Q_OBJECT
@@ -584,6 +585,9 @@ private slots:
     }
     void attachmentQueue() {
         try { release::attachmentQueue(); } catch (const std::exception &e) { QFAIL(e.what()); }
+    }
+    void photoAttachments() {
+        try { images::run(); } catch (const std::exception &e) { QFAIL(e.what()); }
     }
     void fileInvitations() {
 #ifdef PADESK_HAS_RTC
@@ -753,13 +757,13 @@ private slots:
             check(!b.find(download) && !b.find("download_"+msg), "saved item still offers download");
             b.shot("received-folder");
             a.submit(core, "qaowner", "Master");
-            await([&]{ return a.find("more_" + msg) && a.desk.usedBytes() >= bytes.size(); }, "archive survives login");
-            a.click("more_" + msg);
+            await([&]{ return a.find("attachmentTitle_" + msg) && a.desk.usedBytes() >= bytes.size(); }, "archive survives login");
+            a.click("attachmentTitle_" + msg, Qt::RightButton);
             a.click("deleteHosted");
             drive::preview(a,1,"archive-confirm");
             drive::cancel(a);
             check(a.transfer(id)["state"].toString() == "hosted", "cancelled delete removed server copy");
-            a.click("more_" + msg);
+            a.click("attachmentTitle_" + msg, Qt::RightButton);
             a.click("deleteHosted");
             drive::preview(a,1);
             drive::commit(a);
@@ -1776,7 +1780,7 @@ private slots:
             const auto id = row(a.desk.messages(),"fileName",drive::fixtureName(2))["id"].toString();
             check(!id.isEmpty() && ids.size()==1 && ids.first()==id,"search chose wrong file");
             a.click("locate_"+id);
-            await([&]{ return !a.find("locate_"+id) && a.inView("more_"+id); }, "locate original chat message");
+            await([&]{ return !a.find("locate_"+id) && a.inView("attachmentTitle_"+id); }, "locate original chat message");
             a.shot("compact-chat-located");
             check(a.desk.selectedDeviceId()==target,"file search changed peer");
         } catch (const std::exception &e) { QFAIL(e.what()); }

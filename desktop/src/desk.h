@@ -302,6 +302,7 @@ public:
     Q_INVOKABLE void declineAttachment(const QString &messageId);
     Q_INVOKABLE void deleteHosted(const QString &id);
     Q_INVOKABLE void openFile(const QString &messageId);
+    Q_INVOKABLE void requestImagePreview(const QString &id, const QString &ticket);
     Q_INVOKABLE void revealFile(const QString &messageId);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE bool clipboardHasImage() const;
@@ -310,6 +311,7 @@ public:
     Remote *remote() const { return m_remote; }
     Api &api() { return m_api; }
 signals:
+    void imagePreviewReady(const QString &id, const QString &ticket, const QString &dataUrl, const QString &error);
     void sessionChanged();
     void storageChanged();
     void attachmentDraftsChanged();
@@ -445,6 +447,7 @@ private:
     bool m_quotaExceeded = false, m_driveReady = false, m_historyStarted = false, m_devicesReady = false;
     QString m_driveStatus;
     quint64 m_historyEpoch = 0;
+    quint64 m_imageRequest = 0;
     int m_syncLimit = 40;
     qint64 m_before = 0, m_cursor = 0;
     QHash<QString, QJsonObject> m_window;
@@ -490,11 +493,13 @@ private:
     void commitLoginOptions(qint64 expires);
     bool saveLogin(const SavedLogin &login, const QString &origin, const QString &account);
     void forgetLogin();
-    void restoreLogin();
+    void restoreLogin(bool allowGatewayWait);
+    void waitForGateway(quint64 epoch, int attempt, const QString &reason);
     void stopRestore(const QString &error, bool discard);
     void applyStartup(bool on);
     void authenticate(const QString &server, const QString &account, const QString &password,
-                      const QString &name, const QString &code, bool registering, const QString &localPassword = {});
+                      const QString &name, const QString &code, bool registering, const QString &localPassword = {},
+                      bool launch = false);
     void opaque(QJsonObject auth, const QString &password, const QString &replacement,
                 const QString &mode, Api::Callback done);
     QJsonObject makeRecovery(const QByteArray &wrapping) const;

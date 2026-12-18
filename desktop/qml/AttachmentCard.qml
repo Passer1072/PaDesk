@@ -12,8 +12,10 @@ Rectangle {
     readonly property bool running: Theme.running(transferState)
     readonly property bool ongoing: running || transferState === "paused"
     readonly property bool voice: message.type === "voice" && !!message.localPath && desk.audioAvailable
-    readonly property bool canDownload: !message.localPath && (!message.offerStage || (message.mine && transferState === "hosted")) && (transferState === "received" || transferState === "hosted"
-        || (task.direction === "download" && transferState === "canceled"))
+    readonly property bool canDownload: Theme.canDownload(message, task)
+    readonly property bool receive: canDownload || Theme.incomingOffer(message, task)
+    readonly property bool photo: Theme.localPhoto(message)
+    readonly property bool primary: receive || photo || voice
     readonly property bool saved: !!message.localPath && !running && !["direct","waiting","paused","failed"].includes(transferState)
     readonly property string offerText: Theme.offerText(task,message)
     readonly property bool narrow: width < 295 || host.low
@@ -23,9 +25,35 @@ Rectangle {
     // filename outside the visible chat area.
     readonly property bool hasImage: !host.low && Theme.isThumbnail(thumb) && Theme.fileIcon(message) === "image"
     height: lines.implicitHeight + (host.low ? 16 : narrow ? 20 : 25)
-    color: Theme.panel
+    color: trigger.down ? Theme.chip : Theme.panel
     radius: Theme.rail ? 10 : 14
-    border.color: Theme.line
+    border.color: trigger.visualFocus ? Theme.accent : Theme.line
+    // A press belongs to one message. Recycled delegates and a held press must
+    // never send a second click to whichever transfer happens to be visible.
+    AbstractButton {
+        id: trigger
+        objectName: "attachment_" + card.message.id
+        anchors.fill: parent
+        focusPolicy: Qt.StrongFocus
+        property string heldId: ""
+        property bool showedMenu: false
+        Accessible.name: (card.receive ? "接收 " : card.photo ? "查看大图 " : card.voice ? "播放语音 " : "") + card.message.fileName
+        Accessible.description: "长按或右键打开文件操作"
+        onPressed: { heldId = card.message.id; showedMenu = false }
+        onPressAndHold: {
+            if (heldId !== card.message.id) return
+            showedMenu = true
+            card.host.messageMenu(card.message)
+        }
+        onClicked: if (!showedMenu && heldId === card.message.id && card.primary) card.host.primaryAttachment(card.message)
+        Keys.onPressed: event => {
+            if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))) {
+                card.host.messageMenu(card.message)
+                event.accepted = true
+            }
+        }
+        HoverHandler { cursorShape: card.primary ? Qt.PointingHandCursor : Qt.ArrowCursor }
+    }
     Rectangle {
         visible: Theme.study
         width: 3
@@ -37,19 +65,19 @@ Rectangle {
         anchors.centerIn: parent
         width: parent.width - (card.narrow ? 20 : 27)
         spacing: card.host.low ? 5 : 10
-        AbstractButton {
+        FileGlyph {
+            objectName: "photo_" + card.message.id
             visible: card.hasImage
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(184, Math.round(parent.width * 0.59))
-            Accessible.name: "图片操作 " + card.message.fileName
-            background: FileGlyph { file: card.message; preview: true }
-            onClicked: card.host.messageMenu(card.message)
-            HoverHandler { cursorShape: Qt.PointingHandCursor }
+            Layout.preferredHeight: Math.min(184, Math.round(parent.width * 0.59), Math.max(62, card.host.height - 338))
+            file: card.message
+            preview: true
         }
         RowLayout {
             spacing: card.narrow ? 6 : 10
             Layout.fillWidth: true
             FileGlyph {
+                objectName: "attachmentIcon_" + card.message.id
                 visible: !card.hasImage && card.width > 231
                 file: card.message
                 Layout.preferredHeight: card.narrow ? 33 : 41
@@ -60,6 +88,7 @@ Rectangle {
                 Layout.minimumWidth: 18
                 spacing: 3
                 Ink {
+                    objectName: "attachmentTitle_" + card.message.id
                     Layout.fillWidth: true
                     Layout.minimumWidth: 12
                     text: card.message.fileName || "附件"
@@ -91,7 +120,7 @@ Rectangle {
                 onClicked: desk.playVoice(card.message.id)
             }
             ActionButton {
-                visible: card.saved && !card.voice
+                visible: card.saved && !card.voice && !card.photo
                 glyph: "folder"; kind: "soft"; hint: "在文件夹中显示"
                 extent: 35; iconSize: 17; roundness: 18
                 onClicked: desk.revealFile(card.message.id)
@@ -100,12 +129,6 @@ Rectangle {
                 visible: !!card.task.id && (active || canResume)
                 host: card.host
                 task: card.task
-            }
-            ActionButton {
-                objectName: "more_" + card.message.id
-                glyph: "more"; hint: "文件操作"
-                extent: 29; iconSize: 16
-                onClicked: card.host.messageMenu(card.message)
             }
         }
         Meter { visible: card.ongoing; Layout.fillWidth: true; progress: card.done }
@@ -132,5 +155,11 @@ Rectangle {
             OfferActions { task: card.task; message: card.message }
         }
     }
-    TapHandler { acceptedButtons: Qt.RightButton; onTapped: card.host.messageMenu(card.message) }
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.RightButton
+        property string heldId: ""
+        onPressed: heldId = card.message.id
+        onClicked: if (heldId === card.message.id) card.host.messageMenu(card.message)
+    }
 }

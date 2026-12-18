@@ -1,5 +1,7 @@
 #pragma once
 #include "remote.h"
+#include <QDateTime>
+#include <QJsonArray>
 #include <atomic>
 
 namespace PaDesk {
@@ -63,6 +65,43 @@ public:
         return log;
     }
     static void fallback(Remote *viewer) { viewer->fallBack(true); }
+    static void checkHomeApproval(Remote *host, const QString &peer) {
+        // A synthetic same-account request through the ordinary consent gate.
+        // Do not run the event loop between selecting the path and stopping:
+        // the end-to-end transport is exercised by HomePeer independently.
+        QVERIFY(host->loopback());
+        const auto sid = newId();
+        const QJsonObject request{{"t", "request"}, {"at", QDateTime::currentSecsSinceEpoch()},
+                                  {"from", peer}, {"sid", sid}, {"formats", QJsonArray{"jpeg-v1"}},
+                                  {"control", true}, {"trickle", true}, {"home", true}};
+        host->onSignal(request);
+        QCOMPARE(host->state(), QString("incoming"));
+        QJsonObject route{{"t", "home"}, {"from", peer}, {"sid", sid}, {"grant", newId()},
+                          {"key", QString::fromLatin1(randomBytes(32).toBase64())}};
+        host->onSignal(route);
+        QVERIFY(!host->homeRelay());
+        host->respond(true, false);
+        QCOMPARE(host->state(), QString("connecting"));
+        QVERIFY(!host->control() && isId(host->m_homeGrant));
+        host->onSignal(route);
+        QVERIFY(!host->homeRelay());
+        route["grant"] = host->m_homeGrant;
+        route["sid"] = newId();
+        host->onSignal(route);
+        QVERIFY(!host->homeRelay());
+        route["sid"] = sid;
+        host->onSignal({{"t", "offer"}, {"sid", sid}, {"from", peer}, {"sdp", ""}});
+        QVERIFY(host->m_directFailed && host->state() == "connecting");
+        host->onSignal(route);
+        QVERIFY(host->homeRelay() && !host->control() && !host->videoActive());
+        const auto deadline = host->m_deadline;
+        route["key"] = "";
+        host->onSignal(route);
+        QVERIFY(host->homeRelay() && host->m_deadline == deadline);
+        host->stop();
+        host->onSignal(route);
+        QVERIFY(!host->homeRelay() && host->state() == "idle" && host->m_homeGrant.isEmpty());
+    }
     static void focusOffscreen(Remote *viewer) {
         viewer->m_focused = true;
         viewer->m_transport.sendControl({{"t", "focus"}, {"active", true}});

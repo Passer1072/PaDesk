@@ -75,7 +75,22 @@ FocusScope {
         if (session.inlineView && !session.split) session.conversation()
         chat.toggleSearch()
     }
-    function messageMenu(m) { operations.showFor(m) }
+    function messageMenu(m) { session.release(); operations.showFor(m) }
+    function primaryAttachment(m, fromFiles = false) {
+        const latest = desk.messages.find(item => item.id === m.id && item.transferId === m.transferId)
+        if (!activePeer || !latest || latest.peer !== peerId || latest.retracted) return
+        const job = byTransferId(latest.transferId)
+        session.release()
+        if (Theme.localPhoto(latest)) {
+            picture.showFor(latest)
+        } else if (Theme.incomingOffer(latest, job) || Theme.canDownload(latest, job)) {
+            desk.download(latest.id)
+        } else if (fromFiles) {
+            goToMessage(latest.id)
+        } else if (latest.localPath && latest.type === "voice" && desk.audioAvailable) {
+            desk.playVoice(latest.id)
+        }
+    }
     function quote(m) { chat.quote(m) }
     function forward(m) { chooser.showFor(m) }
     function filePane() {
@@ -413,6 +428,7 @@ FocusScope {
     InviteSheet { id: invite; host: stage }
     AccountSheet { id: account; host: stage }
     MessageSheet { id: operations; host: stage }
+    ImagePreview { id: picture; host: stage }
     TransferSheet { id: tasks; host: stage }
     DriveSheet { id: cloud; host: stage }
     ConfirmSheet { id: confirmation }

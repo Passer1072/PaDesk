@@ -32,11 +32,11 @@ Item {
     readonly property bool wantsInput: viewer && active && !!bridge?.control
     readonly property string status: {
         if (phase === "requesting") return "等待对方确认"
-        if (phase === "connecting") return "正在连接"
+        if (phase === "connecting") return bridge?.homeRelay ? "正在连接 PaCore" : "正在直连"
         if (phase === "paused") return "会话已暂停"
         if (phase === "incoming") return "请求共享"
         if (!active) return ""
-        if (hosting) return bridge.control ? "允许对方操作" : "正在共享屏幕"
+        if (hosting) return (bridge.homeRelay ? "PaCore 交互" : "P2P 直连") + (bridge.control ? " · 可操作" : " · 仅查看")
         return !bridge.control ? "仅查看" : captured ? "正在控制" : "输入已释放"
     }
     readonly property bool captured: holder !== null
@@ -48,7 +48,7 @@ Item {
     readonly property bool videoActive: !!bridge?.videoActive
     onVideoActiveChanged: {
         desiredWidth = videoActive ? 1920 : 1280
-        desiredRate = videoActive ? 30 : 12
+        desiredRate = videoActive ? 60 : 12
         desiredQuality = videoActive ? 68 : 62
         release()
     }

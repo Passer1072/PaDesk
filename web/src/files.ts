@@ -5,6 +5,7 @@ import {Api, friendly, ServiceError} from './api'
 import {Drive,type EntryPost,type DriveItem,type DriveDetail} from './drive'
 import {Archive,ChannelUnavailable} from './rtc'
 import {Cache} from './cache'
+import {makeThumb,photoLimit,safeThumb} from './photos'
 import {Direct} from './direct'
 import {Offers,bodyBinding,ended,canSendNow,readyForDirect,type OfferBinding} from './offers'
 import type {History} from './history'
@@ -31,6 +32,7 @@ export interface Job {
   route?:'archive'|'device'|'small'
   retry?:()=>Promise<void>
   snapshot?:{file:Blob;hashes:string[]}
+  localThumb?:string
   stop:boolean; task?:Pending; output?:Blob; running?:Promise<void>
 }
 
@@ -107,6 +109,34 @@ function pendingJob(m:Manifest,peer:string,mode:Mode):Job{
 
 export class Files {
   jobs=new Map<string,Job>()
+  // Local sender originals are short-lived, bounded, and never written to a browser database.
+  private sentPhotos=new Map<string,Blob>()
+  private async attachPhoto(job:Job,manifest:Manifest,file:Blob){
+    const thumb=await makeThumb(file)
+    active(job,this.api)
+    if(!thumb)return
+    manifest.thumb=thumb
+    this.sentPhotos.set(job.id,file)
+    let total=0
+    for(const photo of this.sentPhotos.values())total+=photo.size
+    for(const [id,photo] of this.sentPhotos){
+      if(total<=64*1024*1024&&this.sentPhotos.size<=16)break
+      this.sentPhotos.delete(id)
+      total-=photo.size
+    }
+  }
+  localCopy(m:Manifest){
+    const job=this.jobs.get(m.id)
+    if(job?.task&&sameManifest(job.task.manifest,m)){
+      const file=job.output??this.sentPhotos.get(m.id)
+      if(file)return {job,file}
+    }
+  }
+  thumbnail(m:Manifest){
+    const job=this.jobs.get(m.id)
+    if(job?.output&&job.localThumb&&job.task&&sameManifest(job.task.manifest,m))return job.localThumb
+    return safeThumb(m.thumb)
+  }
   readonly direct:Direct
   readonly offers:Offers
   private watching=new Set<string>()
@@ -146,7 +176,7 @@ export class Files {
     this.archive=new Archive(api)
     this.cache=new Cache(api.me.device.id,api.identity)
     const timer=setInterval(()=>this.tick(),10000)
-    api.signal.addEventListener('abort',()=>clearInterval(timer),{once:true})
+    api.signal.addEventListener('abort',()=>{clearInterval(timer);this.sentPhotos.clear()},{once:true})
   }
   async restore(){
     const tasks=await this.cache.list<Pending>('jobs')
@@ -328,6 +358,7 @@ export class Files {
       j.phase='preparing';j.stage='preparing';this.onUpdate(j)
       const dirs=new Set<string>()
       const hashes:string[]=[]
+      const photo:Blob[]|undefined=peer.id!==this.api.me.device.id&&kind==='image'&&m.size<=photoLimit?[]:undefined
       const canServe=!offer&&peer.id!==this.api.me.device.id&&typeof RTCPeerConnection==='function'&&m.size>0
       let block=new Uint8Array(Math.min(chunkSize,m.size)),fill=0,index=0,prepared=0
       for(const f of files){
@@ -346,6 +377,7 @@ export class Files {
           const bytes=new Uint8Array(await f.slice(offset,offset+count).arrayBuffer())
           if(bytes.length!==count || !count)throw Error('原文件读取不完整')
           hash.update(bytes);block.set(bytes,fill)
+          photo?.push(new Blob([bytes]))
           fill+=count;offset+=count;prepared+=count
           if(fill===block.length){
             if(canServe)hashes.push(await pieceDigest(block))
@@ -359,6 +391,7 @@ export class Files {
         m.entries.push({path,size:f.size,dir:false,sha256:sodium.to_hex(hash.digest())})
       }
       if(prepared!==m.size||fill!==0)throw Error('文件大小发生改变')
+      if(photo)await this.attachPhoto(j,m,new Blob(photo,{type:mime(kind,name)}))
       await this.prepare(j,peer,m,kind,files.some(f=>/^video\//i.test(f.type)),offer)
       if(canServe)j.snapshot={file:files.length===1?files[0]:new Blob(files),hashes}
       await this.run(j)
@@ -413,6 +446,9 @@ export class Files {
     const original=body.attachment!
     validate(original,body.kind)
     const m:Manifest={...original,id:uuid(),key:nonceKey()}
+    // Re-generate a preview from the verified forwarded bytes. Never replay
+    // untrusted display metadata supplied by the original sender.
+    delete m.thumb
     this.api.identity.pin(peer)
     const job=pendingJob(m,peer.id,'up')
     return this.schedule(job,async()=>{
@@ -429,7 +465,9 @@ export class Files {
         await this.cache.piece(m.id,i,chunkEncode(m.id,i,m.key,plain))
         job.done+=plain.length;this.onUpdate(job)
       }
-      await this.assemble(m,body.kind,job,true)
+      const image=body.kind==='image'&&peer.id!==this.api.me.device.id&&m.size<=photoLimit
+      const verified=await this.assemble(m,body.kind,job,!image)
+      if(image)await this.attachPhoto(job,m,verified)
       await this.prepare(job,peer,m,body.kind,false,this.offers.enabled)
       await this.run(job)
     })
@@ -476,11 +514,13 @@ export class Files {
     }
     await this.cache.trim(job.id)
     await this.cache.remove('jobs',job.id)
-    job.output=undefined;job.retry=undefined;job.snapshot=undefined
+    job.output=undefined;job.retry=undefined;job.snapshot=undefined;job.localThumb=undefined
+    this.sentPhotos.delete(job.id)
     this.jobs.delete(job.id)
     this.onUpdate(job)
   }
   withdraw(id:string){
+    this.sentPhotos.delete(id)
     this.direct.forget(id)
     const j=this.jobs.get(id)
     if(j?.mode==='down'||j?.task?.offer)void this.forget(j).catch(()=>{})
@@ -901,6 +941,10 @@ export class Files {
       }
       const output=await this.assemble(m,kind,j)
       active(j,this.api)
+      if(kind==='image'&&!j.task!.driveItem&&m.size<=photoLimit){
+        j.localThumb=await makeThumb(output)
+        active(j,this.api)
+      }
       if(j.offer?.to===me&&!j.offer.delivered){
         const o=await this.offers.require(this.binding(j),'received')
         if(!o.delivered)throw Error('接收回执尚未确认')

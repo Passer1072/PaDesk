@@ -23,6 +23,10 @@ std::optional<VideoSpec> negotiateVideo(const QString &sdp, bool offer) {
         const auto mid = QString::fromStdString(video->mid());
         static const QRegularExpression valid(QStringLiteral(R"(^[a-zA-Z0-9_-]{1,32}$)"));
         if (!valid.match(mid).hasMatch()) return {};
+        // iOS may advertise several baseline payloads in ascending level
+        // order. Select the highest compatible level actually advertised,
+        // not the first H.264 entry, and preserve its own payload and NACK.
+        std::optional<VideoSpec> best;
         for (int pt : video->payloadTypes()) {
             const auto *map = video->rtpMap(pt);
             if (!map || pt < 96 || pt > 127 || map->clockRate != 90000 ||
@@ -37,13 +41,14 @@ std::optional<VideoSpec> negotiateVideo(const QString &sdp, bool offer) {
                     hex.toUInt(&validHex, 16);
                     if (!validHex) continue;
                     const int level = hex.right(2).toInt(nullptr, 16);
-                    if (level < 31 || level > 52) continue;
+                    if (!Screen::VideoProfile::supportsLevel(level) || (best && best->level >= level)) continue;
                     const auto profile = QString("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=") + hex;
-                    return VideoSpec{video->mid(), pt, level, profile.toStdString(),
+                    best = VideoSpec{video->mid(), pt, level, profile.toStdString(),
                                      map->hasFeedback("nack") || video->hasFeedback("nack")};
                 }
             }
         }
+        return best;
     }
     return {};
 }

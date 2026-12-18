@@ -459,11 +459,12 @@ export class Workspace {
       if(this.albumFilter!=='全部'&&this.albumFilter!==kind)continue
       const b=command(a.name,undefined,()=>this.receive(l),'albumItem',false)
       const o=this.m.files.offers.state(a.id)
-      b.classList.remove('iconBtn');b.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',span('cut',a.name),
+      b.classList.remove('iconBtn');b.append(this.fileArt(l,b),box('grow',span('cut',a.name),
         span('muted cut',humanSize(a.size)+(o?' · '+offerStatus(o,l.mine):''))))
       if(o&&o.to===this.m.self.id&&o.stage==='waiting'){
         b.title='接收 '+a.name+' · '+offerNotice;b.setAttribute('aria-description',b.title)
       }
+      this.fileMenu(b,l)
       items.append(b)
     }
     if(!items.childElementCount)items.append(box('empty','暂无文件'))
@@ -562,6 +563,50 @@ export class Workspace {
       }
     })
   }
+  private fileArt(l:Letter,button:HTMLButtonElement){
+    const body=l.data!,file=body.attachment!
+    const art=box('art '+body.kind,icon(fileIcon(body.kind)))
+    const thumb=body.kind==='image'&&file.entries.length===1&&!file.entries[0].dir&&this.m.files.thumbnail(file)
+    if(thumb){
+      const img=tag('img','inlinePhoto')
+      img.alt='';img.decoding='async';img.draggable=false
+      img.onerror=()=>{img.remove();button.classList.remove('hasPhoto')}
+      img.src='data:image/jpeg;base64,'+thumb
+      art.append(img);button.classList.add('hasPhoto')
+    }
+    return art
+  }
+  private fileMenu(button:HTMLButtonElement,l:Letter){
+    let timer=0,held=false,startX=0,startY=0
+    const cancel=()=>{clearTimeout(timer);timer=0}
+    const show=()=>{
+      cancel()
+      if(held||!button.isConnected||this.stopped)return
+      held=true
+      this.actions(l)
+    }
+    button.setAttribute('aria-keyshortcuts','Shift+F10')
+    const note=button.getAttribute('aria-description')||(button.title.startsWith('查看')?button.title:'')
+    button.setAttribute('aria-description',(note?note+'。':'')+'长按、右键或 Shift+F10 查看操作')
+    button.onpointerdown=e=>{
+      cancel();held=false
+      if(!e.isPrimary||e.button!==0||e.pointerType==='mouse')return
+      startX=e.clientX;startY=e.clientY
+      timer=window.setTimeout(show,520)
+    }
+    button.onpointermove=e=>{if(timer&&Math.hypot(e.clientX-startX,e.clientY-startY)>9)cancel()}
+    button.onpointerup=button.onpointercancel=button.onpointerleave=cancel
+    button.oncontextmenu=e=>{e.stopPropagation();e.preventDefault();show()}
+    button.onkeydown=e=>{
+      held=false
+      if(e.key==='ContextMenu'||(e.key==='F10'&&e.shiftKey)){e.preventDefault();show()}
+    }
+    // Mobile engines can synthesize a click at the end of a long press.
+    button.addEventListener('click',e=>{
+      cancel()
+      if(held){e.preventDefault();e.stopImmediatePropagation();held=false}
+    },true)
+  }
   private renderLetter(l:Letter){
     const {msg:m,data:d,mine}=l
     const row=box('letter'+(mine?' mine':''))
@@ -578,14 +623,16 @@ export class Workspace {
     if(d.attachment){
       const a=d.attachment, j=this.m.files.jobs.get(a.id)
       const o=this.m.files.offers.state(a.id)
+      const local=this.m.files.localCopy(a)
       const get=command(a.name,undefined,()=>this.receive(l),'fileCard',false)
       get.classList.remove('iconBtn');get.dataset.file=a.id
       const status=j?jobText(j):o?offerStatus(o,mine):'已归档'
       const suffix=d.kind!=='folder'&&a.name.match(/\.[a-z0-9]{1,8}$/i)?.[0]
       const name=tag('strong','fileTitle',span('cut',suffix?a.name.slice(0,-suffix.length):a.name),suffix&&tag('bdi','',suffix))
-      get.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',name,
+      get.append(this.fileArt(l,get),box('grow',name,
         span(o?'muted offerStatus':'muted cut',humanSize(a.size)+' · '+status)),
-        j?.output?icon(Eye):o?'':icon(Download))
+        local?icon(Eye):o?'':icon(Download))
+      if(local)get.title=(d.kind==='image'?'查看大图 ':'查看与保存 ')+a.name
       if(j?.task?.offer)get.querySelector<HTMLElement>('.muted')!.dataset.phase=j.phase+':'+!!j.running+':'+!!j.accepting
       bubble.classList.add('hasFile')
       bubble.append(get)
@@ -604,14 +651,14 @@ export class Workspace {
           accept.setAttribute('aria-description',offerNotice)
           actions.append(help(offerNotice,'接收说明'),box('grow'),
             command('拒绝',undefined,()=>this.m.files.decline(d),'decline'),accept)
-        }else if(o.stage==='cloud'&&!j?.running){
+        }else if(o.stage==='cloud'&&!j?.running&&!local){
           actions.append(icon(Cloud),span('grow muted','云端副本'),command('下载',Download,()=>this.receive(l),'subtle'))
         }
         if(actions.childElementCount)bubble.append(actions)
       }
+      this.fileMenu(get,l)
     }
     if(d.text)bubble.append(linkify(d.text))
-    const menu=btn('消息选项',Ellipsis,()=>this.actions(l))
     bubble.oncontextmenu=e=>{
       if((e.target as HTMLElement).closest('a')||getSelection()?.toString())return
       e.preventDefault();this.actions(l)
@@ -625,7 +672,7 @@ export class Workspace {
       info.append(state)
     }
     if(mine)info.append(span('receipt',m.read_at?'已读':invitation?'邀请已发':d.attachment||this.m.archive.supported?'已发送':'已送达'),icon(m.read_at?CheckCheck:Check))
-    info.append(menu)
+    if(!d.attachment)info.append(btn('消息选项',Ellipsis,()=>this.actions(l)))
     row.append(bubble,info)
     return row
   }
@@ -642,7 +689,11 @@ export class Workspace {
       content.append(box('sample',brief(l).slice(0,150)))
       if(l.data.text)content.append(option('复制',Copy,async()=>{await navigator.clipboard.writeText(l.data!.text);close();toast('已复制')}))
       const o=l.data.attachment&&this.m.files.offers.state(l.data.attachment.id)
-      if(l.data.attachment&&(!o||!ended(o)))content.append(option(o?.stage==='cloud'?'下载原件':'接收原件',Download,()=>{close();this.receive(l)}))
+      if(l.data.attachment){
+        const local=this.m.files.localCopy(l.data.attachment)
+        if(local)content.append(option(l.data.kind==='image'?'查看大图':'查看与保存',Eye,()=>{close();this.receive(l)}))
+        else if(!o||!ended(o))content.append(option(o?.stage==='cloud'?'下载原件':'接收原件',Download,()=>{close();this.receive(l)}))
+      }
       content.append(option('引用',Reply,()=>{close();if(this.showSearch)this.toggleSearch(false);this.setReply(l);this.text.focus()}),
         option('转发',Forward,()=>{
           const {content}=sheet('转发给')
@@ -672,7 +723,9 @@ export class Workspace {
     if(!d)return
     const id=l.data.attachment.id
     const prev=this.m.files.jobs.get(id)
-    if(prev?.output){this.panels.preview(prev);return}
+    const local=this.m.files.localCopy(l.data.attachment)
+    if(local){this.panels.preview(local.job,local.file);return}
+    if(prev?.output){toast('本机副本与当前文件不一致');return}
     const o=this.m.files.offers.state(id)
     if(o&&ended(o)){toast(offerStatus(o,l.mine));return}
     if(o&&o.stage!=='cloud'&&o.to!==this.m.self.id){
@@ -718,7 +771,7 @@ export class Workspace {
     row.dataset.pendingFile=j.id
     const name=tag('strong','pendingName',j.name)
     name.title=j.name
-    const open=btn('查看传输详情',Ellipsis,()=>this.panels.transfers(1))
+    const open=btn('查看传输详情',ArrowLeftRight,()=>this.panels.transfers(1))
     const status=span('pendingStatus','')
     const retry=command('重试发送',RefreshCw,()=>{
       if(j.running||this.m.files.jobs.get(j.id)!==j||j.confirmed||this.peer!==j.peer)return

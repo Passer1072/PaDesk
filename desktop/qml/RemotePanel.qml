@@ -55,7 +55,7 @@ Rectangle {
                 Ink {
                     id: mode
                     anchors.centerIn: parent
-                    text: panel.controller.status
+                    text: (!panel.tiny && panel.controller.active ? "P2P · " : "") + panel.controller.status
                     font.pixelSize: 12
                     color: canvas.armed ? "#83edbd" : "#b4d8ff"
                 }

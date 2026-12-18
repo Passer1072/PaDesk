@@ -783,3 +783,44 @@ progress::-moz-progress-bar{background:var(--accent)}
   .offerActions button{min-height:32px}
   .hasFile:has(.offerActions) .fileCard{padding-block:6px}
 }
+
+/* The preview belongs to the message button. The original still requires a tap. */
+.fileCard,.albumItem{touch-action:manipulation;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.hasPhoto .art{overflow:hidden;background:var(--paper)}
+.hasPhoto .art>svg{display:none}
+.inlinePhoto{display:block;width:100%;height:100%;object-fit:contain;min-height:0;min-width:0;pointer-events:none}
+.fileCard.hasPhoto{flex-wrap:wrap;gap:9px;padding:8px 10px 10px}
+.fileCard.hasPhoto .art{width:100%;height:clamp(98px,28dvh,216px);border-radius:calc(var(--radius) - 4px)}
+.albumItem.hasPhoto .inlinePhoto{object-fit:cover}
+.fileCard.hasPhoto .grow{padding-inline:3px}
+.fileCard.hasPhoto .muted{margin-top:1px}
+.fileCard.hasPhoto .fileTitle{font-size:14px}
+.sheet.photoSheet{width:min(1100px,calc(100vw - 24px));height:var(--page-height);max-width:none}
+.photoSheet .sheetContent{padding:0;gap:0;flex:1;overflow:hidden}
+.photoSheet .sheetHead .iconBtn{width:44px;height:44px;flex-shrink:0}
+.photoSheet .photoViewport{flex:1;min-height:0;overflow:auto;background:#080d15;color:#e2ebf5;overscroll-behavior:contain}
+.photoViewport>span{display:grid;place-items:center;padding:12px;text-align:center;height:100%}
+.photoViewport canvas{width:100%;height:100%;display:block;object-fit:contain;cursor:zoom-in}
+.photoViewport.zoomed canvas{width:210%;height:210%;cursor:zoom-out}
+.photoTools{display:flex;align-items:center;gap:8px;padding:8px 12px}
+.photoTools>*{flex:none}
+.photoTools .grow{flex:1;min-width:0}
+.photoTools .button{min-height:42px}
+@media(max-width:500px){
+  .sheet.photoSheet{width:calc(100vw - 12px)}
+  .photoTools{gap:4px;padding:6px}
+  .photoTools .button,.photoTools .subtle{font-size:14px;padding-inline:10px}
+  .photoTools:has(.subtle) .grow{display:none}
+  .photoTools:has(.subtle){justify-content:space-between}
+}
+@media(max-height:480px){
+  .photoSheet .sheetHead{min-height:44px;padding-block:0}
+  .photoTools{padding-block:3px}
+  .photoTools .button,.photoTools .subtle{min-height:36px}
+}
+@media(max-height:420px){
+  .fileCard.hasPhoto{flex-wrap:nowrap;gap:5px}
+  .fileCard.hasPhoto .art{width:64px;height:48px}
+  .fileCard.hasPhoto .inlinePhoto{object-fit:cover}
+  .fileCard.hasPhoto .muted{font-size:12px}
+}

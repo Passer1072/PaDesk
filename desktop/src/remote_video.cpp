@@ -33,7 +33,7 @@ void Remote::startVideo() {
     }
     ++m_videoGeneration;
     m_lastVideo = m_clock.elapsed();
-    m_nextCapture = m_clock.nsecsElapsed();
+    m_videoPacer = {};
     m_keyframe = m_needIDR = true;
     m_capture.setSingleShot(true);
     if (m_host) captureVideo();
@@ -50,9 +50,9 @@ void Remote::clearVideo() {
     m_video = m_offerVideo = m_keyframe = m_needIDR = m_haveTimestamp = m_hardwareVideo = false;
     m_videoQueued = m_videoMisses = m_videoErrors = m_bitrateKbps = m_dropped = m_recentSent = 0;
     m_encoding = m_decoding = false;
-    m_penalty = m_slow = m_stable = 0;
+    m_videoFeedback = {};
     m_lastTimestamp = 0;
-    m_videoBytes = m_nextCapture = m_lastVideo = 0;
+    m_videoBytes = m_lastVideo = 0;
     m_recovery = {};
     m_lastQuality = -2000;
 }
@@ -81,27 +81,19 @@ void Remote::fallBack(bool notify) {
 }
 Screen::VideoProfile Remote::effectiveVideoProfile() const {
     auto profile = m_videoProfile;
-    const int level = m_transport.videoLevel();
-    const int ceiling = level <= 32 ? 1280 : level <= 42 ? 1920 : 2560;
-    const int rate = (level <= 31 || (level >= 40 && level <= 41)) ? 30 : level == 50 ? 40 : 60;
-    profile.width = qMin(ceiling, profile.width);
-    profile.fps = qMin(rate, profile.fps);
-    if (m_penalty >= 1) profile.quality = qMax(35, profile.quality - 12);
-    if (m_penalty >= 2) { profile.width = qMin(1920, profile.width); profile.fps = qMin(35, profile.fps); }
-    if (m_penalty >= 3) { profile.width = qMin(1280, profile.width); profile.fps = qMin(24, profile.fps); }
-    if (m_penalty >= 4) { profile.width = qMin(960, profile.width); profile.fps = qMin(15, profile.fps); }
-    return profile;
+    const int penalty = m_videoFeedback.penalty();
+    if (penalty >= 1) profile.quality = qMax(35, profile.quality - 12);
+    if (penalty >= 2) { profile.width = qMin(1920, profile.width); profile.fps = qMin(35, profile.fps); }
+    if (penalty >= 3) { profile.width = qMin(1280, profile.width); profile.fps = qMin(24, profile.fps); }
+    if (penalty >= 4) { profile.width = qMin(960, profile.width); profile.fps = qMin(15, profile.fps); }
+    return profile.atLevel(m_transport.videoLevel());
 }
 void Remote::captureVideo() {
-    if (!videoActive() || !m_host || !m_lane) return;
+    if (!videoActive() || !m_host || !m_lane || m_encoding) return;
     if (!m_host->healthy()) return finish(QStringLiteral("共享已停止，当前桌面不可交互。"));
     const auto profile = effectiveVideoProfile();
-    const auto interval = 1000000000LL / profile.fps;
     const qint64 now = m_clock.nsecsElapsed();
-    m_nextCapture = qMax(m_nextCapture + interval, now + 1000000LL);
-    const auto delay = int((m_nextCapture - now + 500000) / 1000000);
-    m_capture.start(qMax(delay, 1));
-    if (m_encoding) { ++m_dropped; return; }
+    m_dropped += m_videoPacer.begin(now, profile.fps);
     const auto source = m_host->source();
     if (!source) return finish(QStringLiteral("桌面采集已停止。"));
     m_encoding = true;
@@ -116,6 +108,9 @@ void Remote::captureVideo() {
             m_encoding = false;
             if (!m_host->healthy()) return finish(QStringLiteral("当前桌面不可共享。"));
             if (!packet) return fallBack(true);
+            // This is the only point where a second capture can be scheduled.
+            // The one-shot timer yields to control events even when already due.
+            m_capture.start(m_videoPacer.delayMs(m_clock.nsecsElapsed()));
             if (packet.value.bytes.isEmpty()) return; // no visual change
             if (!m_transport.sendVideo(packet.value.bytes, stamp, packet.value.idr)) return fallBack(true);
             ++m_frames; ++m_recentSent;
@@ -192,12 +187,6 @@ void Remote::adaptVideo(const QJsonObject &report) {
     const int seen = report["frames"].toInt(-1), lost = report["dropped"].toInt(-1);
     if (seen < 0 || seen > 180 || lost < 0 || lost > 180) return;
     const int sent = std::exchange(m_recentSent, 0);
-    // A stationary screen has no frame-rate target. Only lower quality for sustained
-    // pressure, and recover slowly to avoid recurrent codec resets.
-    const bool congested = m_rtt > 280 || lost > 3 || (sent >= 10 && seen * 4 < sent * 3);
-    m_slow = congested ? m_slow + 1 : 0;
-    m_stable = !congested && sent >= 5 && m_rtt < 140 ? m_stable + 1 : 0;
-    if (m_slow >= 2 && m_penalty < 4) { ++m_penalty; m_slow = 0; m_keyframe = true; }
-    if (m_stable >= 8 && m_penalty > 0) { --m_penalty; m_stable = 0; m_keyframe = true; }
+    if (m_videoFeedback.report(m_clock.elapsed(), m_rtt, sent, seen, lost)) m_keyframe = true;
 }
 } // namespace PaDesk

@@ -139,6 +139,23 @@ QtObject {
         return ({ folder: "文件夹", image: "图片", film: "视频", sound: "音频", box: "压缩包", doc: "文件" })[fileIcon(message)]
     }
 
+    function incomingOffer(message, task) {
+        const stage = message.offerStage || ""
+        return !!message.id && !message.mine && !message.localPath && !task.id && message.state !== "deleted"
+            && (stage === "cloud" || (message.canAccept && ["waiting", "accepted", "cloud_requested", "uploading"].includes(stage)))
+    }
+
+    function canDownload(message, task) {
+        const state = task.state || message.state || ""
+        return !message.localPath && !message.retracted && (!message.offerStage || (message.mine && state === "hosted"))
+            && (state === "received" || state === "hosted" || (task.direction === "download" && state === "canceled"))
+    }
+
+    function localPhoto(message) {
+        return !!message.localPath && !message.retracted && message.type !== "folder"
+            && /\.(png|jpg|jpeg|bmp|gif|webp|heic|avif)$/i.test(message.fileName || "")
+    }
+
     function percent(value) {
         return Math.max(0, Math.min(1, Number(value || 0)))
     }

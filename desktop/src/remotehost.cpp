@@ -60,6 +60,7 @@ public:
         auto *layout = new QHBoxLayout(this);
         layout->setContentsMargins(14, 7, 7, 7);
         auto *label = new QLabel(this);
+        m_label = label;
         label->setTextFormat(Qt::PlainText);
         label->setText((control ? QStringLiteral("正在允许操作") : QStringLiteral("正在共享主屏幕")) +
                        "  ·  " + name.simplified().left(28) + "  ·  Ctrl+Alt+Shift+F9  ");
@@ -78,6 +79,14 @@ public:
         return m_hotkey && m_wts && isVisible();
     }
     bool active() const { return !m_interrupted && m_hotkey && m_wts && isVisible() && !isMinimized(); }
+    void showHomeRelay() {
+        m_label->setText(QStringLiteral("PaCore 中转 · ") + m_label->text());
+        adjustSize();
+        const auto *screen = QGuiApplication::primaryScreen();
+        if (!screen) return interruptNow();
+        const auto area = screen->availableGeometry();
+        move(area.center().x() - width() / 2, area.top() + 8);
+    }
     void retire() {
         m_interrupt = {};
         if (m_hotkey) UnregisterHotKey(m_hwnd, emergencyId);
@@ -107,6 +116,7 @@ private:
     }
     std::function<void()> m_interrupt;
     HWND m_hwnd = nullptr;
+    QLabel *m_label = nullptr;
     bool m_interrupted = false, m_hotkey = false, m_wts = false;
 };
 
@@ -313,6 +323,7 @@ public:
         return true;
     }
     bool healthy() const override { return m_bar && m_bar->active() && interactiveDesktop(); }
+    void showHomeRelay() override { if (m_bar) m_bar->showHomeRelay(); }
     std::shared_ptr<Source> source() const override { return m_source; }
     void close() override {
         m_control = false;

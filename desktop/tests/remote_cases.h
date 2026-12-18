@@ -3,6 +3,70 @@
 #include <QtEndian>
 
 namespace PaDesk {
+inline void videoChecks() {
+    const Screen::VideoProfile hd, small{1280, 60, 68}, large{2560, 60, 70}, legacy{1920, 30, 68};
+    QCOMPARE(hd.width, 1920);
+    QCOMPARE(hd.fps, 60);
+    QCOMPARE(hd.atLevel(31).width, 1280);
+    QCOMPARE(hd.atLevel(31).fps, 30);
+    QCOMPARE(hd.atLevel(32).fps, 60);
+    QCOMPARE(hd.atLevel(40).fps, 30);
+    QCOMPARE(hd.atLevel(41).fps, 30);
+    QCOMPARE(small.atLevel(41).fps, 60);
+    QCOMPARE(hd.atLevel(42).fps, 60);
+    QCOMPARE(large.atLevel(42).width, 1920);
+    QCOMPARE(hd.atLevel(50).fps, 60);
+    QCOMPARE(large.atLevel(50).fps, 40);
+    QCOMPARE(large.atLevel(51).fps, 60);
+    QCOMPARE(large.atLevel(51).width, 2560);
+    QCOMPARE(legacy.atLevel(51).fps, 30);
+    QVERIFY(!Screen::VideoProfile::supportsLevel(39));
+    QVERIFY(!Screen::VideoProfile::supportsLevel(49));
+    Screen::VideoPacer pace;
+    qint64 now = 0;
+    for (int i = 0; i < 120; ++i) {
+        QCOMPARE(pace.begin(now, 60), 0);
+        now += 17000000; // a slightly late frame should not cost a second 16.7 ms slot
+        QCOMPARE(pace.delayMs(now), 0);
+    }
+    now += 120000000;
+    QVERIFY(pace.begin(now, 60) >= 6);
+    QVERIFY(pace.delayMs(now) >= 12); // no catch-up burst after a stall
+    QCOMPARE(pace.begin(now, 30), 0);
+    QCOMPARE(pace.delayMs(now), 33);
+    pace = {};
+    now = 0;
+    for (int i = 0; i < 600; ++i) {
+        QCOMPARE(pace.begin(now, 60), 0);
+        now += 3000000;
+        now += pace.delayMs(now) * 1000000LL;
+    }
+    QVERIFY(qAbs(now - 10000000000LL) <= 500000); // no accumulated millisecond rounding
+
+    Screen::VideoFeedback feedback;
+    now = 0;
+    auto update = [&](int sent, int seen, int lost, int rtt = 320, int elapsed = 1000) {
+        return feedback.report(now += elapsed, rtt, sent, seen, lost);
+    };
+    QVERIFY(!update(80, 0, 0));
+    for (int i = 0; i < 12; ++i) QVERIFY(!update(60, 60, 0));
+    for (int i = 0; i < 12; ++i) QVERIFY(!update(1, 0, 0));
+    QVERIFY(!update(73, 51, 0)); // crossed reporting boundaries
+    QVERIFY(!update(47, 69, 0));
+    QCOMPARE(feedback.penalty(), 0);
+    QVERIFY(!update(60, 50, 10));
+    QVERIFY(update(60, 50, 10));
+    QCOMPARE(feedback.penalty(), 1);
+    for (int i = 0; i < 7; ++i) QVERIFY(!update(60, 60, 0));
+    QVERIFY(update(60, 60, 0));
+    QCOMPARE(feedback.penalty(), 0);
+    QVERIFY(!update(60, 52, 0, 470));
+    QVERIFY(update(60, 52, 0, 470));
+    QVERIFY(!update(60, 10, 0, 470, 3000));
+    QVERIFY(!update(60, 10, 0, 470, 50));
+    QCOMPARE(feedback.penalty(), 1);
+}
+
 inline void frameChecks() {
     QImage image(1920, 1080, QImage::Format_RGB32);
     for (int y = 0; y < image.height(); ++y)
@@ -104,6 +168,8 @@ inline void secureSignalChecks() {
 inline void remoteRoundTrip(Desk &viewer, Desk &host, const std::shared_ptr<RecordedDesktop> &log) {
     Remote *v = viewer.remote(), *h = host.remote();
     QTRY_VERIFY_WITH_TIMEOUT(viewer.selectedDevice()["capabilities"].toList().contains("remote-host-v1"), 15000);
+    RemoteHarness::checkHomeApproval(h, viewer.deviceId());
+    QVERIFY(!log->consented && !log->visible && log->captures.load() == 0);
     v->request(host.deviceId(), true);
     QTRY_COMPARE_WITH_TIMEOUT(h->state(), QString("incoming"), 12000);
     QVERIFY(h->control());

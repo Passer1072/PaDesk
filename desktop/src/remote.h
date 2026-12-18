@@ -1,5 +1,6 @@
 #pragma once
 #include "remotehost.h"
+#include "remotehome.h"
 #include "remotetransport.h"
 #include "keyframebudget.h"
 #include <QElapsedTimer>
@@ -19,6 +20,7 @@ class Remote final : public QObject {
     Q_PROPERTY(bool available READ available CONSTANT)
     Q_PROPERTY(bool canHost READ canHost CONSTANT)
     Q_PROPERTY(bool videoActive READ videoActive NOTIFY changed)
+    Q_PROPERTY(bool homeRelay READ homeRelay NOTIFY changed)
     Q_PROPERTY(bool hardwareVideo READ hardwareVideo NOTIFY changed)
     Q_PROPERTY(int bitrateKbps READ bitrateKbps NOTIFY changed)
     Q_PROPERTY(int droppedFrames READ droppedFrames NOTIFY changed)
@@ -41,6 +43,7 @@ public:
     bool available() const { return RemoteTransport::available(); }
     bool canHost() const { return available() && m_nativeHost; }
     bool videoActive() const { return m_video && m_state == "active"; }
+    bool homeRelay() const { return m_homeSelected; }
     bool hardwareVideo() const { return m_hardwareVideo; }
     int bitrateKbps() const { return m_bitrateKbps; }
     int droppedFrames() const { return m_dropped; }
@@ -82,6 +85,8 @@ private:
     void onSignal(const QJsonObject &payload);
     void signalPeer(const QString &type, QJsonObject detail = {});
     void connectSession(const QString &offer = {});
+    void connectHome(const QJsonObject &payload);
+    void captureHome();
     void onOpened();
     void onControl(const QJsonObject &data, bool movement);
     void onFragment(const QByteArray &bytes);
@@ -105,12 +110,14 @@ private:
     QList<QPointer<QVideoSink>> m_sinks;
     QVideoFrame m_latest;
     Screen::VideoProfile m_videoProfile;
+    Screen::VideoPacer m_videoPacer;
+    Screen::VideoFeedback m_videoFeedback;
     quint64 m_videoGeneration = 0;
-    qint64 m_nextCapture = 0, m_lastVideo = 0, m_lastQuality = -2000;
+    qint64 m_lastVideo = 0, m_lastQuality = -2000;
     KeyframeBudget m_recovery;
     qint64 m_videoBytes = 0;
     int m_videoQueued = 0, m_videoMisses = 0, m_videoErrors = 0, m_dropped = 0, m_bitrateKbps = 0;
-    int m_penalty = 0, m_slow = 0, m_stable = 0, m_recentSent = 0;
+    int m_recentSent = 0;
     bool m_video = false, m_offerVideo = false, m_keyframe = false, m_hardwareVideo = false;
     bool m_needIDR = false, m_haveTimestamp = false;
     quint32 m_lastTimestamp = 0;
@@ -133,5 +140,9 @@ private:
     int m_seconds = 0, m_width = 0, m_height = 0, m_fps = 0, m_rtt = 0, m_frames = 0, m_rate = 0;
     qint64 m_deadline = 0, m_lastPacket = 0, m_lastPing = 0, m_lastAuth = 0, m_lastStats = 0, m_number = 0;
     quint32 m_frameNumber = 0, m_urlSerial = 0;
+    RemoteHome m_home;
+    QString m_homeGrant;
+    qint64 m_homeUntil = 0;
+    bool m_offerHome = false, m_homeSelected = false, m_directFailed = false;
 };
 } // namespace PaDesk

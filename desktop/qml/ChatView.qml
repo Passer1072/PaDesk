@@ -274,7 +274,10 @@ Rectangle {
             boundsBehavior: Flickable.StopAtBounds
             reuseItems: true
             cacheBuffer: 380
-            model: chat.host.activePeer ? desk.messages : []
+            // Keep the pointer grab when a read receipt, transfer update or
+            // thumbnail changes a row while the user is holding that card.
+            readonly property var rows: chat.host.activePeer ? desk.messages : []
+            model: rows.length
             ScrollBar.vertical: ScrollBar {
                 policy: ScrollBar.AsNeeded
                 onPressedChanged: {
@@ -302,10 +305,10 @@ Rectangle {
                 }
             }
             delegate: MessageRow {
-                required property var modelData
+                required property int index
                 width: history.width
                 host: chat.host; timeline: chat
-                message: modelData
+                message: history.rows[index] || ({ id: "", type: "text" })
             }
         }
         Column {

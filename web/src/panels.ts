@@ -1,7 +1,7 @@
 import {
   Plus,UserRoundPlus,Check,Copy,Trash2,Pause,Play,X,Download,FolderOpen,LogOut,
   Palette,Server,HardDrive,Pencil,Pin,PinOff,ShieldCheck,Unlink,ArrowDown,ArrowUp,Link2,Cloud,Upload,UserRound,Folder,ChevronDown,
-  RefreshCw,Search,Wifi,WifiOff,MessageCircle
+  RefreshCw,Search,Wifi,WifiOff,MessageCircle,ZoomIn,ZoomOut
 } from 'lucide'
 import {box,tag,avatar,identity,span,input,formatTime,option,icon,confirm,help,btn,command,close,sheet,toast,report} from './ui'
 import {fingerprint} from './keys'
@@ -10,6 +10,7 @@ import {Model} from './model'
 import {memberCapacity} from './quotas'
 import {security} from './account-ui'
 import {StoragePanel} from './storage'
+import {photoCanvas} from './photos'
 import {humanSize,validId,type Device} from './types'
 import {validate,type Job} from './files'
 import {canSendNow,ended,offerStatus} from './offers'
@@ -415,25 +416,52 @@ export class Panels {
       return box('job',box('row',icon(j.mode==='up'?ArrowUp:ArrowDown),
         box('grow',label,detail),buttons),bar,span('jobText',''))
   }
-  preview(j:Job){
-    if(!j.output)throw Error('请重新下载')
-    const {d,content}=sheet('已校验原件')
-    const blob=j.output,url=URL.createObjectURL(blob)
+  preview(j:Job,blob=j.output){
+    if(!blob)throw Error('请重新下载')
+    const {d,content}=sheet(j.output?'已校验原件':'本机原图')
+    const url=URL.createObjectURL(blob)
     d.addEventListener('close',()=>setTimeout(()=>URL.revokeObjectURL(url),10000),{once:true})
-    if(blob.type.startsWith('image/')){
-      const image=tag('img','media');image.src=url;image.alt=j.name
-      content.append(image)
-    }else if(blob.type.startsWith('video/')||blob.type.startsWith('audio/')){
+    const save=tag('a','primary button',icon(Download),'保存文件')
+    save.href=url;save.download=fileName(j)
+    const file=new File([blob],fileName(j),{type:blob.type})
+    const share=navigator.canShare?.({files:[file]})?command('系统分享',ArrowUp,()=>navigator.share({files:[file]}),'subtle'):undefined
+    if(blob.type.startsWith('image/')&&j.task?.kind==='image'){
+      d.classList.add('photoSheet')
+      const view=box('photoViewport',span('','正在读取图片…'))
+      view.tabIndex=0
+      view.setAttribute('aria-label','图片预览')
+      const zoom=btn('放大图片',ZoomIn,()=>{
+        const large=view.classList.toggle('zoomed')
+        const text=large?'适应窗口':'放大图片'
+        zoom.replaceChildren(icon(large?ZoomOut:ZoomIn))
+        zoom.title=text;zoom.setAttribute('aria-label',text)
+        view.scrollLeft=(view.scrollWidth-view.clientWidth)/2
+        view.scrollTop=(view.scrollHeight-view.clientHeight)/2
+        view.focus({preventScroll:true})
+      })
+      zoom.disabled=true
+      const name=span('grow cut',fileName(j))
+      name.title=fileName(j)
+      content.append(view,box('photoTools',name,zoom,save,share))
+      void photoCanvas(blob).catch(()=>undefined).then(canvas=>{
+        if(!d.open){if(canvas)canvas.width=canvas.height=0;return}
+        if(!canvas){view.replaceChildren(span('','图片格式不支持或尺寸过大，可保存后查看'));return}
+        canvas.setAttribute('role','img');canvas.setAttribute('aria-label',fileName(j))
+        canvas.ondblclick=()=>zoom.click()
+        zoom.disabled=false
+        view.replaceChildren(canvas)
+        d.addEventListener('close',()=>{canvas.width=canvas.height=0},{once:true})
+      })
+      return
+    }
+    if(blob.type.startsWith('video/')||blob.type.startsWith('audio/')){
       const media=tag(blob.type.startsWith('video/')?'video':'audio','media')
       media.controls=true;media.src=url
       if(media instanceof HTMLVideoElement)media.playsInline=true
       content.append(media)
     }
-    const save=tag('a','primary button',icon(Download),'保存文件')
-    save.href=url;save.download=fileName(j)
     content.append(tag('strong','block',fileName(j)),box('row',span('muted',humanSize(blob.size)),help('已在本机核验 SHA-256。使用保存文件或系统分享，选择保存位置。')),save)
-    const file=new File([blob],fileName(j),{type:blob.type})
-    if(navigator.canShare?.({files:[file]}))content.append(command('系统分享',ArrowUp,()=>navigator.share({files:[file]}),'subtle'))
+    if(share)content.append(share)
   }
 
   friend(d:Device){

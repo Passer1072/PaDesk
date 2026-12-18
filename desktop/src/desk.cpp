@@ -1,4 +1,5 @@
 #include "desk.h"
+#include <iterator>
 #include "startup.h"
 #ifdef PADESK_HAS_RTC
 #include "network/peerrelay.h"
@@ -174,7 +175,7 @@ void Desk::loadLoginOptions() {
         // never starts a login, nor does editing a different account.
         QTimer::singleShot(0, this, [this, epoch = m_epoch] {
             if (epoch == m_epoch && m_autoLogin && hasSavedLogin(m_serverUrl, m_loginName))
-                login(m_serverUrl, m_loginName, {}, m_deviceName);
+                authenticate(m_serverUrl, m_loginName, {}, m_deviceName, {}, false, {}, true);
         });
     }
 }
@@ -295,7 +296,30 @@ void Desk::stopRestore(const QString &error, bool discard) {
     if (discard) forgetLogin();
     emit loginOptionsChanged();
 }
-void Desk::restoreLogin() {
+void Desk::waitForGateway(quint64 epoch, int attempt, const QString &reason) {
+    if (!m_restoringLogin || epoch != m_epoch) return;
+    // Wait inside this launch only. No password, token, or device data goes to /health.
+    static constexpr int delays[] = {4000, 8000, 16000, 30000, 30000};
+    if (attempt >= int(std::size(delays))) return stopRestore(reason, false);
+    QTimer::singleShot(delays[attempt], this, [this, epoch, attempt, reason] {
+        if (!m_restoringLogin || epoch != m_epoch) return;
+        m_api.probeHealth([this, epoch, attempt, reason](Response health) {
+            if (!m_restoringLogin || epoch != m_epoch) return;
+            if (health.ok() && health.status == 200 && health.json["ok"].toBool() &&
+                health.json["version"].toInt() == 1 &&
+                (!health.json.contains("upgrading") || health.json["upgrading"] == false)) {
+                ++m_epoch;
+                clearError();
+                if (m_restoringLogin) restoreLogin(false);
+                return;
+            }
+            if (!health.ok() && !health.gatewayUnavailable() && health.status != 0)
+                return stopRestore(health.error, false);
+            waitForGateway(epoch, attempt + 1, reason);
+        });
+    });
+}
+void Desk::restoreLogin(bool allowGatewayWait) {
     const auto packet = readLocalPacket(loginPath(m_base));
     const auto granted = SavedLogin::open(packet, loginBinding(m_base, m_serverUrl, m_loginName, !m_testRoot.isEmpty()));
     if (!granted.valid() || sha256(packet) != m_loginDigest)
@@ -310,8 +334,18 @@ void Desk::restoreLogin() {
         if (m_restoringLogin && m_epoch == epoch)
             stopRestore(QStringLiteral("登录超时，请检查网络后手动登录。"), false);
     });
-    // Only /auth/me is allowed until this precise approved identity is verified.
-    m_api.get("/auth/me", [this, granted](Response response) {
+    // Only /auth/me may carry the saved grant until the approved identity is verified.
+    m_api.get("/auth/me", [this, granted, allowGatewayWait](Response response) {
+        if (allowGatewayWait && response.gatewayUnavailable() && m_autoLogin && m_savedAuto) {
+            const auto epoch = ++m_epoch; // invalidate the original authentication deadline
+            m_api.reset();
+            if (!m_restoringLogin || epoch != m_epoch) return;
+            fail(response.error + QStringLiteral(" 正在等待恢复，可取消。"));
+            QTimer::singleShot(120000, this, [this, epoch, reason = response.error] {
+                if (m_restoringLogin && epoch == m_epoch) stopRestore(reason, false);
+            });
+            return waitForGateway(epoch, 0, response.error);
+        }
         if (!response.ok()) return stopRestore(response.error, response.status == 401 || response.status == 403);
         const auto device = response.json["device"].toObject(), user = response.json["user"].toObject();
         if (user["id"] != granted.accountId || user["username"] != m_loginName ||
@@ -351,7 +385,8 @@ void Desk::registerAccount(const QString &server, const QString &account, const 
     authenticate(server, account, password, name, code.trimmed(), true);
 }
 void Desk::authenticate(const QString &server, const QString &account, const QString &password,
-                        const QString &name, const QString &code, bool registering, const QString &localPassword) {
+                        const QString &name, const QString &code, bool registering, const QString &localPassword,
+                        bool launch) {
     if (m_busy || m_authenticated || m_pendingApproval) return;
     clearError();
     const QString origin = Api::normalizedServer(server);
@@ -401,7 +436,7 @@ void Desk::authenticate(const QString &server, const QString &account, const QSt
     m_lock = std::make_unique<QLockFile>(QDir(m_profilePath).filePath("device.lock"));
     if (!m_lock->tryLock(0)) return fail(QStringLiteral("此账号已在本机另一个 PaDesk 窗口中打开。"));
     changeBusy(true);
-    if (restore) return restoreLogin();
+    if (restore) return restoreLogin(launch);
     status(QStringLiteral("验证设备身份…"));
     const QString keyPath = QDir(m_profilePath).filePath("device.bin");
     const bool replace = !localPassword.isEmpty();

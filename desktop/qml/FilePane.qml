@@ -106,18 +106,36 @@ Rectangle {
                 cellWidth: Math.max(1, width / (pane.grid ? Math.max(2, Math.floor(width / 192)) : 1))
                 cellHeight: pane.grid ? Math.max(136, Math.round(cellWidth * 0.59) + 61) : 61
                 boundsBehavior: Flickable.StopAtBounds
-                model: pane.filtered
+                model: pane.filtered.length
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 delegate: AbstractButton {
                     id: entry
-                    required property var modelData
+                    required property int index
+                    readonly property var modelData: pane.filtered[index] || ({ id: "", fileName: "" })
                     objectName: "locate_" + modelData.id
                     hoverEnabled: true
                     width: list.cellWidth - (pane.grid ? 8 : 3)
                     height: list.cellHeight - 3
-                    Accessible.name: "查看原消息 " + modelData.fileName
-                    onClicked: pane.host.goToMessage(modelData.id)
-                    onPressAndHold: pane.host.messageMenu(modelData)
+                    property string pressedId: ""
+                    property bool held: false
+                    readonly property var task: pane.host.byTransferId(modelData.transferId)
+                    readonly property string operation: Theme.localPhoto(modelData) ? "查看大图"
+                        : Theme.incomingOffer(modelData,task) || Theme.canDownload(modelData,task) ? "接收" : "查看原消息"
+                    Accessible.name: operation + " " + modelData.fileName
+                    Accessible.description: "长按或右键打开文件操作"
+                    onPressed: { pressedId = modelData.id; held = false }
+                    onClicked: if (!held && pressedId === modelData.id) pane.host.primaryAttachment(modelData, true)
+                    onPressAndHold: {
+                        if (pressedId !== modelData.id) return
+                        held = true
+                        pane.host.messageMenu(modelData)
+                    }
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))) {
+                            pane.host.messageMenu(modelData)
+                            event.accepted = true
+                        }
+                    }
                     background: Rectangle {
                         radius: Theme.radius
                         color: entry.down ? Theme.selected : entry.hovered ? Theme.chip : "transparent"
@@ -152,7 +170,7 @@ Rectangle {
                     }
                     TapHandler { acceptedButtons: Qt.RightButton; onTapped: pane.host.messageMenu(entry.modelData) }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    Hint { text: entry.modelData.fileName + " · 定位到消息"; show: entry.hovered }
+                    Hint { text: entry.modelData.fileName + " · " + entry.operation; show: entry.hovered }
                 }
             }
             Column {

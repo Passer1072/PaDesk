@@ -1,4 +1,4 @@
-# PaDesk 原生桌面端 0.2.8
+# PaDesk 原生桌面端 0.2.9
 
 使用 C++20、Qt 6、libsodium、SQLite 和可选 libdatachannel。应用入口在 `src/main.cpp`，QML 从 `qrc:/qml/Main.qml` 加载。界面契约见 [BRIDGE.md](BRIDGE.md)，共享的网络与媒体协议见 [PaCore v1](../docs/protocol.md)、[v1.1 云盘和历史](../docs/cloud.md)、[文件直连](../docs/rtc.md) 和 [远控协议](../docs/remote.md)。
 
@@ -23,7 +23,7 @@ ctest --test-dir build/desktop -C Release --output-on-failure
 构建机器可以用 [verify-win.ps1](verify-win.ps1) 对本机生成的 ZIP 做可重复验证。先在空目录解压，清除 Qt 相关环境变量，PATH 仅保留系统目录，用隔离的配置启动实际交付的程序。成功后只在验证目录加入 QtTest 和测试程序，继续运行桌面、直连、编码和渲染测试。示例如下。
 
 ```powershell
-& .\desktop\verify-win.ps1 -BuildDirectory .\build\desktop -Archive .\build\desktop\PaDesk-Windows-x64-0.2.8.zip -TestCore .\build\desktop\pacore-test.exe -OutputDirectory .\build\desktop\portable-validation
+& .\desktop\verify-win.ps1 -BuildDirectory .\build\desktop -Archive .\build\desktop\PaDesk-Windows-x64-0.2.9.zip -TestCore .\build\desktop\pacore-test.exe -OutputDirectory .\build\desktop\portable-validation
 ```
 
 验证脚本要求空的目标路径和支持 D3D11 硬件编码的系统。这种隔离验证仍共享当前电脑的系统 DLL、驱动、字体及系统组件，需要另外在目标系统测试实际显示、采集、声音和驱动。用户运行说明见 [START.md](windows/START.md)，第三方声明见 [licenses](licenses/README.md)。

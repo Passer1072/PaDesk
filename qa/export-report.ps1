@@ -4,8 +4,9 @@
 param(
     [switch]$ValidateOnly,
     [switch]$BeforeFileInvitations,
+    [switch]$BeforePhotoAttachments,
     [string]$OfferBuildDirectory,
-    [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\build\qa-028-offers')
+    [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\build\qa-029\full')
 )
 $ErrorActionPreference = 'Stop'
 $dir = [IO.Path]::GetFullPath($BuildDirectory)
@@ -39,6 +40,8 @@ $cases = [ordered]@{
 if (!$BeforeFileInvitations) {
     $cases['fileInvitations'] = '接收、拒绝、取消、立即发送和超额直连'
 }
+$photos = !$BeforeFileInvitations -and !$BeforePhotoAttachments
+if ($photos) { $cases['photoAttachments'] = '图片缩略图、单击接收和放大、菜单、缩放关闭与原图校验' }
 $offerNote = ''
 $offerTimes = @{}
 if ($OfferBuildDirectory) {
@@ -116,6 +119,7 @@ foreach ($scale in $scales.Keys) {
     }
     foreach ($height in 294,480) {
         $panels = @('drive-normal','narrow-quotas','login-options','draft')
+        if ($photos) { $panels += @('photo-before','photo-open') }
         if (!$BeforeFileInvitations) { $panels += @('offer-receiving','offer-sending','offer-transfer') }
         foreach ($panel in $panels) {
             $file = Get-CaptureFile $scale "$panel-360x$height"
@@ -170,6 +174,25 @@ $drafts = @(
     Get-EvidenceCard 1 'draft-restored' '重新登录后恢复未提交的附件和文字'
     Get-EvidenceCard 1 'draft-received' '点发送后，对方只收到保留的两项和文字'
 )
+$photoCards = @()
+$photoSection = ''
+if ($photos) {
+    $photoCards = @(
+        Get-EvidenceCard 1.25 'photo-before-360x294' '最小窗口，保留图片和接收按钮'
+        Get-EvidenceCard 1.5 'photo-before-360x480' '仅显示缩略图，尚未接收原图'
+        Get-EvidenceCard 1 'photo-before-menu' '右键或长按打开文件操作'
+        Get-EvidenceCard 1.75 'photo-open-360x294' '小窗放大查看，关闭按钮始终可见'
+        Get-EvidenceCard 1 'photo-open-1280x720' '校验本机图片后查看大图'
+        Get-EvidenceCard 1.25 'photo-local-only' '清理云端副本并重新登录后，本机缩略图仍在'
+        Get-EvidenceCard 1.75 'photo-local-after-cleanup' '删除云端副本后仍可放大本机原图'
+        Get-EvidenceCard 2 'photo-rejected' '本机副本被改动，拒绝显示'
+    )
+    $photoSection = @"
+<h2>图片预览</h2>
+<p>仅在明确点击时接收原图。收取后再次点击查看，长按和右键打开菜单。检查放大、适应窗口、关闭按钮与 Esc。删除云端副本并重新登录后，本机图片仍可放大。篡改文件后，程序拒绝显示。</p>
+<div class="gallery">$($photoCards -join [Environment]::NewLine)</div>
+"@
+}
 $invitations = @()
 $offerSection = ''
 if (!$BeforeFileInvitations) {
@@ -323,6 +346,7 @@ figcaption span{font-size:13px;color:var(--soft)}@media print{main{padding:0}bod
 $scopeNote
 <p>$($cases.Count) 条交互流程 × $($scales.Count) 档屏幕缩放 · $completed 完成</p>
 <p>Windows 11 · Qt Quick 离屏软件渲染 · 本机独立 PaCore · 合成账号与文件</p></header>
+$photoSection
 $offerSection
 <h2>会话待发区</h2>
 <p>文件、文件夹与图片在点发送前只保存在当前设备、当前会话。测试使用 Qt 离屏剪贴板和合成图片。另核对源文件在待发期间变化时保留草稿。</p>
@@ -375,7 +399,7 @@ $warningNote
 $target = Join-Path $dir 'PaDesk-QA.html'
 $pictures = [regex]::Matches($html,'<img ').Count
 if ($pictures -ne $signin.Count + $captures.Count + $more.Count + $compact.Count + $quota.Count + $resize.Count +
-    $drafts.Count + $mobile.Count + $desktop.Count + $history.Count + $security.Count + $invitations.Count -or
+    $drafts.Count + $mobile.Count + $desktop.Count + $history.Count + $security.Count + $invitations.Count + $photoCards.Count -or
     [regex]::Matches($html,'class="ok"').Count -ne $total -or
     $html -match 'https?://|<script') { throw 'Unexpected report contents' }
 if ($ValidateOnly) {

@@ -1,4 +1,4 @@
-# PaDesk 0.2.8 桌面交互回归
+# PaDesk 桌面交互回归
 
 Qt Test 将真实 `Desk`、QML 和 PaCore 放在离线隔离环境中测试。子进程只监听 `127.0.0.1` 下的临时端口。账号、设备身份、应用设置和传输内容均由测试生成。Qt 使用离屏窗口和进程内模拟剪贴板，禁止启动终端、打开真实文件选择器或读取用户数据。
 
@@ -13,7 +13,7 @@ Qt Test 将真实 `Desk`、QML 和 PaCore 放在离线隔离环境中测试。�
 $env:PADESK_TEST_CORE = (Resolve-Path '.\build\test-only\pacore.exe').ProviderPath
 $env:PADESK_ACCOUNT_LIBRARY = (Resolve-Path '.\build\test-only\padesk_account.lib').ProviderPath
 # 重点功能回归
-.\qa\run-windows.ps1 -Cases physicalScreens,attachmentQueue,fileInvitations,cloudAndLocal,deviceSafety,namesAndPrivacy
+.\qa\run-windows.ps1 -Cases physicalScreens,attachmentQueue,photoAttachments,fileInvitations,cloudAndLocal,deviceSafety,namesAndPrivacy
 # 当前源码没有变化时可以复用刚构建的程序
 .\qa\run-windows.ps1 -SkipBuild -Cases driveViewport,driveReserve,drivePages,historyPages
 # 验收前跑完整 5 档，再核对日志、截图和导出报告
@@ -24,11 +24,11 @@ $env:PADESK_ACCOUNT_LIBRARY = (Resolve-Path '.\build\test-only\padesk_account.li
 .\qa\consent\run-windows.ps1
 ```
 
-可用 `-Core` 和 `-AccountLibrary` 直接传入本地可执行文件与静态库。构建和导出脚本支持 `-BuildDirectory`，默认使用 `build/qa-028-offers`。每档输出 `ui-<缩放>.txt` 和 `Release/evidence-<缩放>/`。同档重跑会替换日志，未执行的截图可能来自上次。每次改动程序或 QML 后都要重新构建。
+可用 `-Core` 和 `-AccountLibrary` 直接传入本地可执行文件与静态库。构建和导出脚本支持 `-BuildDirectory`，默认使用 `build/qa-029/full`。每档输出 `ui-<缩放>.txt` 和 `Release/evidence-<缩放>/`。同档重跑会替换日志，未执行的截图可能来自上次。每次改动程序或 QML 后都要重新构建。
 
-导出脚本会核对五份本轮原生日志、每份 24 条交互流程、响应计时和引用截图的写入时间。检查登录选项、云盘、成员容量、待发区、文件收发卡片和传输列表的 360×294 和 360×480 物理像素，同时核对 15 个大屏渲染帧。分数缩放时，Qt 对逻辑尺寸取整可能使截图与目标相差 1 个物理像素。日志不全、有未通过或跳过的用例、图证过期或程序重新构建过时停止导出。`build/qa-028-offers/PaDesk-QA.html` 内嵌图片，可离线查看。
+导出脚本会核对五份本轮原生日志、每份 25 条交互流程、响应计时和引用截图的写入时间。检查登录选项、云盘、成员容量、待发区、图片接收与预览、文件收发卡片和传输列表的 360×294 和 360×480 物理像素，同时核对 15 个大屏渲染帧。分数缩放时，Qt 对逻辑尺寸取整可能使截图与目标相差 1 个物理像素。日志不全、有未通过或跳过的用例、图证过期或程序重新构建过时停止导出。`build/qa-029/full/PaDesk-QA.html` 内嵌图片，可离线查看。
 
-首次完整回归已包含文件邀请。如需单独复验界面稳定后拍摄的拒收和超额卡片，请保持同一份产品源码与测试核心，指定新的构建目录运行 `.\qa\run-windows.ps1 -BuildDirectory .\build\qa-028-offers\focus -Scale 1,1.25,1.5,1.75,2 -Cases fileInvitations`，随后给导出脚本附加 `-OfferBuildDirectory .\build\qa-028-offers\focus`。导出时额外检查五份复测日志、实际传输字节、截图时间和服务程序的 SHA-256，并标注三张图片来源。重复用例不增加主报告通过数。使用 `-NoRtc` 时跳过文件邀请直连用例，无法导出全量通过报告。
+首次完整回归已包含文件邀请。如需单独复验界面稳定后拍摄的拒收和超额卡片，请保持同一份产品源码与测试核心，指定新的构建目录运行 `.\qa\run-windows.ps1 -BuildDirectory .\build\qa-029\focus -Scale 1,1.25,1.5,1.75,2 -Cases fileInvitations`，随后给导出脚本附加 `-OfferBuildDirectory .\build\qa-029\focus`。导出时额外检查五份复测日志、实际传输字节、截图时间和服务程序的 SHA-256，并标注三张图片来源。重复用例不增加主报告通过数。使用 `-NoRtc` 时跳过文件邀请直连用例，无法导出全量通过报告。 旧版 24 条报告需额外指定 `-BeforePhotoAttachments`，23 条版使用 `-BeforeFileInvitations`。
 
 ## 覆盖内容
 
@@ -43,6 +43,7 @@ $env:PADESK_ACCOUNT_LIBRARY = (Resolve-Path '.\build\test-only\padesk_account.li
 | `physicalScreens` | 每档使用实际截图校验 1920×1080、2560×1440、3840×2160 三种物理分辨率。另测 360×294、360×480、375×667、390×844、430×932、844×390 六种逻辑窗口。检查待发卡、文字、大小、移除和发送入口，无上传和容量预留 |
 | `attachmentQueue` | 粘贴文字、位图和带预览的文件，重复拖入去重，缩放窗口和快速滚动到首尾，逐项移除。重新登录确认待发区仍在，点击后仅发送保留的文件邀请和文字，接收端不自动下载。源文件变化时保留草稿 |
 | `fileInvitations` | 两账号三台隔离设备。11 种宽高检查待接收卡片、立即发送、暂停和取消。核对 48,017 字节真实回环直传及云端留存、同大小提前归档后点击下载、拒绝、确认及取消发送、2,500,001 字节超额文件仅直传。核对文件散列、预留、消息编号、单件同意与长期权限。已批准的另一个设备等待时不能代收，归档后可见下载入口，未自动下载 |
+| `photoAttachments` | 未接收时只显示加密消息内的缩略图，发送端直接查看本机原图。长按与右键均只显示操作菜单。单击接收，再点查看校验后的大图。检查最小窗口、横竖屏、滚轮及按钮缩放、关闭与 Esc 和会话文件入口。接收端在云盘中删除副本，立即查看并重新登录，验证本机原图仍可放大，同长度篡改后拒绝预览 |
 | `cloudAndLocal` | 接收端后台不自动已读，前台阅读同步，独立文件与聊天分别计量。预留改为 2,000,001 字节、恢复默认，管理记录按会话和文字筛选。确认清理云端，取消删除本机，检查重新登录后的本机记录与草稿 |
 | `deviceSafety` | 本机无自撤销入口，修改密码输入校验、关闭清空与取消应急码生成。实际执行另一台设备下线和重新登录，确认草稿保留。删除授权后需重新批准，恢复申请在确认页取消 |
 | `accountFriendSync` | 双方各两台已批准设备，检查备注、置顶、最后访问设备、网络中断与恢复、草稿隔离、直连和远控权限、解除设备与删除好友 |

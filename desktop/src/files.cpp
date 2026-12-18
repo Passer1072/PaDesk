@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QPainter>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -166,27 +167,84 @@ QString fileKind(const QString &path, bool folder) {
     return "file";
 }
 
-QString thumbnail(const QString &path) {
-    QFile f;
-    if (!openSource(f, path) || f.size() > 32 * 1024 * 1024) return {};
-    const auto head = f.peek(12);
+// Decode only supported raster images. Rasterize a first frame with a clean background
+// instead of copying original bytes, EXIF, comments or location into the small preview.
+static QByteArray previewJpeg(QIODevice &device) {
+    const auto head = device.peek(12);
     const QByteArray type = head.startsWith(QByteArray::fromHex("89504e470d0a1a0a")) ? "png"
-        : head.startsWith(QByteArray::fromHex("ffd8ff")) ? "jpeg" : "";
+        : head.startsWith(QByteArray::fromHex("ffd8ff")) ? "jpeg"
+        : head.startsWith("GIF87a") || head.startsWith("GIF89a") ? "gif"
+        : head.startsWith("RIFF") && head.mid(8) == "WEBP" ? "webp"
+        : head.startsWith("BM") ? "bmp" : "";
     if (type.isEmpty()) return {};
-    QImageReader reader(&f, type);
+    QImageReader reader(&device, type);
     reader.setAutoDetectImageFormat(false);
     reader.setAutoTransform(true);
     const auto dimensions = reader.size();
     if (dimensions.isEmpty() || qint64(dimensions.width()) * dimensions.height() > 32000000 ||
         dimensions.width() > 16384 || dimensions.height() > 16384) return {};
-    if (dimensions.width() > 360 || dimensions.height() > 240)
-        reader.setScaledSize(dimensions.scaled(360, 240, Qt::KeepAspectRatio));
+    if (dimensions.width() > 384 || dimensions.height() > 384)
+        reader.setScaledSize(dimensions.scaled(384, 384, Qt::KeepAspectRatio));
     const QImage image = reader.read();
     if (image.isNull()) return {};
-    QByteArray output;
-    QBuffer buffer(&output);
-    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 82)) return {};
-    return "data:image/jpeg;base64," + QString::fromLatin1(output.toBase64());
+    for (int edge : {384, 288, 192, 128}) {
+        const auto size = qMax(image.width(), image.height()) > edge
+            ? image.size().scaled(edge, edge, Qt::KeepAspectRatio) : image.size();
+        QImage raster(size.expandedTo(QSize(1, 1)), QImage::Format_RGB32);
+        if (raster.isNull()) return {};
+        raster.fill(Qt::white);
+        {
+            QPainter paint(&raster);
+            paint.setRenderHint(QPainter::SmoothPixmapTransform);
+            paint.drawImage(raster.rect(), image);
+        }
+        QByteArray output;
+        QBuffer buffer(&output);
+        if (!buffer.open(QIODevice::WriteOnly) || !raster.save(&buffer, "JPEG", edge == 384 ? 74 : 56)) return {};
+        if (output.size() <= 16384) return output;
+    }
+    return {};
+}
+
+QString thumbnail(const QString &path) {
+    QFile f;
+    if (!openSource(f, path) || f.size() > 32 * 1024 * 1024) return {};
+    const auto jpeg = previewJpeg(f);
+    if (jpeg.isEmpty()) return {};
+    return "data:image/jpeg;base64," + QString::fromLatin1(jpeg.toBase64());
+}
+
+QString inlineThumbnail(const Manifest &manifest) {
+    if (manifest.thumb.isEmpty() || manifest.thumb.size() > 16384 ||
+        fileKind(manifest.name, manifest.folder()) != "image") return {};
+    QBuffer source;
+    source.setData(manifest.thumb);
+    if (!source.open(QIODevice::ReadOnly)) return {};
+    {
+        QImageReader reader(&source, "jpeg");
+        reader.setAutoDetectImageFormat(false);
+        const auto dimensions = reader.size();
+        if (dimensions.isEmpty() || dimensions.width() > 384 || dimensions.height() > 384) return {};
+    }
+    if (!source.seek(0)) return {};
+    const auto jpeg = previewJpeg(source);
+    if (jpeg.isEmpty()) return {};
+    return "data:image/jpeg;base64," + QString::fromLatin1(jpeg.toBase64());
+}
+
+Result<QByteArray> verifiedImage(const QString &path, const Manifest &m) {
+    if (m.entries.size() != 1 || m.entries.first().dir || m.entries.first().size != m.size ||
+        m.entries.first().path != m.name || fileKind(m.name, false) != "image" ||
+        m.size <= 0 || m.size > 64LL * 1024 * 1024)
+        return Result<QByteArray>::fail(QStringLiteral("此图片无法在应用内预览。"));
+    QFile file;
+    if (!openSource(file, path) || file.size() != m.size)
+        return Result<QByteArray>::fail(changed);
+    // Decode the verified bytes themselves. Never open the path a second time for display.
+    auto data = file.read(m.size);
+    if (data.size() != m.size || file.size() != m.size || sha256(data).toHex() != m.entries.first().hash)
+        return Result<QByteArray>::fail(QStringLiteral("本机图片已更改，校验失败。"));
+    return {std::move(data), {}};
 }
 
 bool Manifest::folder() const { return !entries.isEmpty() && (entries.size() > 1 || entries.first().dir); }
@@ -203,6 +261,7 @@ QJsonObject Manifest::toJson(bool local) const {
                                 {"sha256", QString::fromLatin1(e.hash)}, {"dir", e.dir}});
     QJsonObject value{{"id", id}, {"name", name}, {"key", QString::fromLatin1(key.toBase64())},
                       {"size", size}, {"entries", list}};
+    if (!thumb.isEmpty()) value.insert("thumb", QString::fromLatin1(thumb.toBase64()));
     if (local) {
         QJsonArray blocks;
         for (const auto &digest : chunkHashes) blocks.append(QString::fromLatin1(digest.toHex()));
@@ -275,6 +334,12 @@ Result<Manifest> parse(const QJsonObject &object, bool local) {
         manifest.entries.append(e);
     }
     if (total != manifest.size) return invalid;
+    const auto hint = object["thumb"].toString();
+    if (!hint.isEmpty() && hint.size() <= 21848 && fileKind(manifest.name, manifest.folder()) == "image") {
+        const auto jpeg = QByteArray::fromBase64(hint.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+        if (jpeg.size() <= 16384 && jpeg.startsWith(QByteArray::fromHex("ffd8ff")) &&
+            jpeg.endsWith(QByteArray::fromHex("ffd9"))) manifest.thumb = jpeg;
+    }
     if (local && object.contains("_hashes")) {
         const auto hashes = object["_hashes"].toArray();
         if (!hashes.isEmpty() && hashes.size() != manifest.count()) return invalid;
@@ -329,6 +394,12 @@ Result<Manifest> scan(const QString &absolute, const QString &id, const Stop &st
             entry.size = file.size();
             if (entry.size < 0 || entry.size > maxSize - out.size)
                 return Result<Manifest>::fail(QStringLiteral("超出单次传输上限。"));
+            // Derive preview from the hash pass. A changed file cannot substitute different pixels
+            // between confirmation and a second read. Never preview any file inside a folder.
+            const bool preview = paths.size() == 1 && !base.isDir() && entry.size > 0 &&
+                entry.size <= 32 * 1024 * 1024 && fileKind(out.name, false) == "image";
+            QByteArray photo;
+            if (preview) photo.reserve(entry.size);
             Network::BlockHash hash;
             qint64 left = entry.size;
             while (left > 0) {
@@ -336,6 +407,7 @@ Result<Manifest> scan(const QString &absolute, const QString &id, const Stop &st
                 const qint64 bytes = qMin(left, qMin<qint64>(512 * 1024, chunkSize - pending));
                 const auto data = file.read(bytes);
                 if (data.size() != bytes) return Result<Manifest>::fail(changed);
+                if (preview) photo.append(data);
                 if (!hash.addData(data) || !chunkHash.addData(data))
                     return Result<Manifest>::fail(hashError);
                 pending += bytes;
@@ -352,6 +424,10 @@ Result<Manifest> scan(const QString &absolute, const QString &id, const Stop &st
             out.size += entry.size;
             entry.hash = hash.finish().toHex();
             if (entry.hash.size()!=64) return Result<Manifest>::fail(hashError);
+            if (preview && !halted(stop)) {
+                QBuffer buffer(&photo);
+                if (buffer.open(QIODevice::ReadOnly)) out.thumb = previewJpeg(buffer);
+            }
         }
         out.entries.append(entry);
     }

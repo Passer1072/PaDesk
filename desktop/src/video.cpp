@@ -4,6 +4,81 @@
 #include <limits>
 
 namespace PaDesk::Screen {
+namespace {
+// H.264 Table A-1, MaxMBPS. Width also caps height (16:9) and keeps the
+// macroblocks per picture within MaxFS for each negotiated level.
+constexpr int macroblocksPerSecond(int level) {
+    switch (level) {
+    case 31: return 108000;
+    case 32: return 216000;
+    case 40: case 41: return 245760;
+    case 42: return 522240;
+    case 50: return 589824;
+    case 51: return 983040;
+    case 52: return 2073600;
+    default: return 0;
+    }
+}
+}
+
+bool VideoProfile::supportsLevel(int level) { return macroblocksPerSecond(level) != 0; }
+VideoProfile VideoProfile::atLevel(int level) const {
+    auto result = *this;
+    result.clamp();
+    if (!supportsLevel(level)) level = 31;
+    result.width = qMin(result.width, level <= 32 ? 1280 : level <= 42 ? 1920 : videoMaxWidth);
+    const int blocks = ((result.width + 15) / 16) * ((result.width * 9 / 16 + 15) / 16);
+    result.fps = qMin(result.fps, macroblocksPerSecond(level) / blocks);
+    return result;
+}
+
+int VideoPacer::begin(qint64 nowNs, int fps) {
+    const auto step = 1000000000LL / qBound(5, fps, videoMaxFps);
+    if (interval != step) {
+        interval = step;
+        deadline = nowNs;
+    }
+    const int missed = int(qMax<qint64>(0, nowNs - deadline) / step);
+    // Limit catch-up to a quarter of a frame after a stall. Never submit
+    // a backlog of obsolete frames just to restore the average rate.
+    deadline = qMax(deadline + step, nowNs + step * 3 / 4);
+    return missed;
+}
+int VideoPacer::delayMs(qint64 nowNs) const {
+    return int(qMax<qint64>(0, deadline - nowNs + 500000) / 1000000);
+}
+
+bool VideoFeedback::report(qint64 nowMs, int rttMs, int sent, int decoded, int dropped) {
+    const auto elapsed = nowMs - previous;
+    const bool baseline = previous < 0 || elapsed < 400 || elapsed > 2400;
+    previous = nowMs;
+    if (rttMs > 0 && (!floorRtt || rttMs < floorRtt)) floorRtt = rttMs;
+    if (baseline) {
+        // The first report has no corresponding send interval. Signalling
+        // stalls can also produce a long gap and a burst of old reports.
+        sentFrames = decodedFrames = droppedFrames = samples = stable = 0;
+        return false;
+    }
+    sentFrames += sent;
+    decodedFrames += decoded;
+    droppedFrames += dropped;
+    if (++samples < 2) return false;
+    const bool moving = sentFrames >= 16;
+    const int gap = sentFrames - decodedFrames;
+    const bool delayed = floorRtt > 0 && rttMs - floorRtt >= 80 && rttMs * 4 >= floorRtt * 5;
+    const bool loss = droppedFrames >= 3 && 20 * droppedFrames >= decodedFrames + droppedFrames;
+    const bool behind = (gap >= 6 && gap * 4 >= sentFrames) ||
+                        (delayed && gap >= 4 && gap * 10 >= sentFrames);
+    const bool pressure = moving && (loss || behind);
+    // A static screen sends occasional refreshes, and a distant connection
+    // may have a high but constant RTT. Neither implies a growing queue.
+    stable = moving && !pressure && gap * 10 <= sentFrames && droppedFrames <= 1 ? stable + 1 : 0;
+    sentFrames = decodedFrames = droppedFrames = samples = 0;
+    if (pressure && tier < 4) { ++tier; return true; }
+    if (stable >= 4 && tier > 0) { --tier; stable = 0; return true; }
+    return false;
+}
+
 void VideoProfile::clamp() {
     width = qBound(640, width, videoMaxWidth);
     fps = qBound(5, fps, videoMaxFps);

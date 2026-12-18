@@ -20,7 +20,8 @@ Rectangle {
         }
         Ink {
             Layout.fillWidth: true; Layout.minimumWidth: 25
-            text: banner.controller.labelledName + " · " + banner.controller.status
+            text: banner.width < 395 && banner.controller.active ? banner.controller.status
+                 : banner.controller.labelledName + " · " + banner.controller.status
             color: banner.controller.hosting ? Theme.warning : Theme.fg
             font.weight: Font.Medium
             font.pixelSize: 13

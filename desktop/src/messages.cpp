@@ -2,10 +2,13 @@
 #ifdef PADESK_HAS_RTC
 #include "network/peerrelay.h"
 #endif
+#include <QBuffer>
 #include <QDateTime>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QImageReader>
 #include <QJsonArray>
+#include <QPainter>
 
 namespace PaDesk {
 namespace {
@@ -15,6 +18,84 @@ QString localTime(qint64 when) {
 }
 qint64 ordering(const QJsonObject &message) {
     return message["created"].toInteger() * 1000000 + message["seq"].toInteger() % 1000000;
+}
+
+// Cloud cleanup erases the attachment key and manifest. Retain only the
+// authenticated file digest alongside the local path inside the encrypted
+// message row. Never derive trust from the file currently at that path.
+constexpr auto imageProof = "_localImageSha256";
+void retainImageProof(QJsonObject &card, const Files::Manifest &m) {
+    if (card["state"] != "deleted" || card["retracted"].toBool() ||
+        card["localPath"].toString().isEmpty() || card["transferId"] != m.id ||
+        card["fileName"] != m.name || card["size"].toInteger(-1) != m.size ||
+        m.entries.size() != 1 || m.entries.first().dir || m.entries.first().path != m.name ||
+        Files::fileKind(m.name, false) != "image") return;
+    card[imageProof] = QString::fromLatin1(m.entries.first().hash);
+}
+
+// For a local-only picture reconstruct just the fields needed for verification.
+// This value has no encryption key and is never used to initiate a transfer.
+Files::Manifest imageSource(const QJsonObject &card, const QJsonObject &detail) {
+    const auto transfer = card["transferId"].toString();
+    if (!isId(transfer) || card["retracted"].toBool()) return {};
+    if (!detail.isEmpty()) {
+        auto parsed = Files::parse(detail);
+        if (parsed && parsed.value.id == transfer) return std::move(parsed.value);
+        return {};
+    }
+    if (card["state"] != "deleted" || card["localPath"].toString().isEmpty()) return {};
+    Files::Manifest local;
+    local.id = transfer;
+    local.name = card["fileName"].toString();
+    local.size = card["size"].toInteger(-1);
+    const auto hash = card[imageProof].toString().toLatin1();
+    if (hash.size() != 64 || QByteArray::fromHex(hash).toHex() != hash ||
+        !Files::safeRelativePath(local.name) || local.name.contains('/')) return {};
+    local.entries.append(Files::Entry{local.name, {}, local.size, 0, hash, false});
+    return local;
+}
+
+// Only rasterize a verified local file. QML receives new, bounded JPEG pixels,
+// never an attachment's path, an SVG, or its caller-supplied media type.
+Result<QString> localImage(const Files::Manifest &manifest, const QString &path, int edge) {
+    auto bytes = Files::verifiedImage(path, manifest);
+    if (!bytes) return Result<QString>::fail(bytes.error);
+    const auto unreadable = Result<QString>::fail(QStringLiteral("此图片格式暂不支持预览。"));
+    const auto head = bytes.value.left(12);
+    const QByteArray format = head.startsWith(QByteArray::fromHex("89504e470d0a1a0a")) ? "png"
+        : head.startsWith(QByteArray::fromHex("ffd8ff")) ? "jpeg"
+        : head.startsWith("GIF87a") || head.startsWith("GIF89a") ? "gif"
+        : head.startsWith("RIFF") && head.mid(8) == "WEBP" ? "webp"
+        : head.startsWith("BM") ? "bmp" : "";
+    if (format.isEmpty()) return unreadable;
+    QBuffer source(&bytes.value);
+    if (!source.open(QIODevice::ReadOnly)) return unreadable;
+    QImageReader reader(&source, format);
+    reader.setAutoDetectImageFormat(false);
+    reader.setAutoTransform(true);
+    const auto size = reader.size();
+    if (size.isEmpty() || size.width() > 16384 || size.height() > 16384 ||
+        qint64(size.width()) * size.height() > 64000000)
+        return Result<QString>::fail(QStringLiteral("图片尺寸超出安全预览范围。"));
+    if (size.width() > edge || size.height() > edge)
+        reader.setScaledSize(size.scaled(edge, edge, Qt::KeepAspectRatio).expandedTo(QSize(1, 1)));
+    const auto decoded = reader.read();
+    if (decoded.isNull()) return unreadable;
+    const auto target = qMax(decoded.width(), decoded.height()) > edge ?
+        decoded.size().scaled(edge, edge, Qt::KeepAspectRatio).expandedTo(QSize(1, 1)) : decoded.size();
+    QImage raster(target, QImage::Format_RGB32);
+    if (raster.isNull()) return unreadable;
+    raster.fill(Qt::white);
+    {
+        QPainter paint(&raster);
+        paint.setRenderHint(QPainter::SmoothPixmapTransform);
+        paint.drawImage(raster.rect(), decoded);
+    }
+    QByteArray jpeg;
+    QBuffer encoded(&jpeg);
+    if (!encoded.open(QIODevice::WriteOnly) || !raster.save(&encoded, "JPEG", edge <= 384 ? 77 : 92))
+        return unreadable;
+    return {"data:image/jpeg;base64," + QString::fromLatin1(jpeg.toBase64()), {}};
 }
 } // namespace
 
@@ -88,14 +169,21 @@ void Desk::cacheMessage(const QJsonObject &card) {
     if (!card.isEmpty() && card["peer"] == m_selectedDeviceId)
         m_window.insert(card["id"].toString(), card);
 }
-bool Desk::saveMessage(const QJsonObject &card) {
+bool Desk::saveMessage(const QJsonObject &input) {
+    auto card = input;
     const auto id = card["id"].toString(), peer = card["peer"].toString();
+    if (card["state"] == "deleted" && !card.contains(imageProof) && !card["localPath"].toString().isEmpty() &&
+        Files::fileKind(card["fileName"].toString(), card["type"] == "folder") == "image") {
+        const auto parsed = Files::parse(m_store.get("detail", id));
+        if (parsed) retainImageProof(card, parsed.value);
+    }
     if (!isId(id) || !isId(peer) || !m_store.put("message", id, card, peer, ordering(card))) return false;
     cacheMessage(card);
     return true;
 }
 void Desk::resetHistory() {
     ++m_historyEpoch;
+    ++m_imageRequest;
     m_window.clear(); m_visible.clear(); m_search.clear();
     m_thumbnails.clear();
     m_syncPending = m_syncAgain = m_loadingOlderMessages = m_hasMoreMessages = false;
@@ -432,7 +520,9 @@ bool Desk::ingest(const QJsonObject &wire, const QJsonObject &verified, bool res
                 message["localPath"] = job->localPath;
             }
             if (previous["state"] == "deleted" || m_deleted.contains(transfer) || !m_store.get("purged", transfer).isEmpty()) {
-                message["state"] = "deleted"; m_store.erase("detail", id);
+                message["state"] = "deleted";
+                retainImageProof(message, manifest.value);
+                m_store.erase("detail", id);
             }
         }
     }
@@ -459,6 +549,7 @@ void Desk::renderMessages() {
             if (!needle.isEmpty() && !r["text"].toString().contains(needle, Qt::CaseInsensitive) &&
                 !r["fileName"].toString().contains(needle, Qt::CaseInsensitive)) continue;
             auto card = r.toVariantMap();
+            card.remove(imageProof);
             card["canAccept"] = r["recipient"] == m_deviceId;
             card.remove("sender");
             card.remove("recipient");
@@ -478,8 +569,10 @@ void Desk::renderMessages() {
             }
             const auto path = card["localPath"].toString();
             if (!path.isEmpty() && !QFileInfo::exists(path)) card["localPath"] = "";
-            card["thumbnailUrl"] = m_thumbnails.value(id);
-            if (card["type"] == "image" && !path.isEmpty()) loadThumbnail(id, path);
+            const bool image = !r["retracted"].toBool() && isId(r["transferId"].toString()) &&
+                Files::fileKind(r["fileName"].toString(), r["type"] == "folder") == "image";
+            card["thumbnailUrl"] = image ? m_thumbnails.value(id) : QString{};
+            if (image) loadThumbnail(id, card["localPath"].toString());
             cards.append(card);
         }
     }
@@ -551,13 +644,65 @@ QVariantMap Desk::localDraft(const QString &peer) const {
 void Desk::loadOlderMessages() { sync(true); }
 
 void Desk::loadThumbnail(const QString &id, const QString &path) {
-    if (m_thumbnails.contains(id) || m_thumbnailPending.contains(id) || m_thumbnailPending.size() >= 4) return;
+    // A remote thumbnail is not a local copy. Once accepted, prefer the original
+    // after checking the hash; the low-resolution hint may be old or absent.
+    const auto localKey = "local:" + id;
+    if ((m_thumbnails.contains(id) && (path.isEmpty() || m_thumbnails.contains(localKey))) ||
+        m_thumbnailPending.contains(id) || m_thumbnailPending.size() >= 3) return;
+    const auto card = m_window.value(id);
+    const auto transfer = card["transferId"].toString();
+    auto detail = m_store.get("detail", id);
+    if (detail.isEmpty()) {
+        const auto job = m_tasks.value(transfer);
+        if (job && job->message == id && job->manifest.id == transfer) detail = job->manifest.toJson();
+    }
+    if (detail.isEmpty() && (path.isEmpty() || !card.contains(imageProof))) return;
     m_thumbnailPending.insert(id);
-    worker([path] { return Files::thumbnail(path); }, [this, id, epoch = m_historyEpoch](QString data) {
+    worker([path, card, detail] {
+        const auto source = imageSource(card, detail);
+        if (source.id.isEmpty()) return QString{};
+        if (!path.isEmpty()) {
+            auto result = localImage(source, path, 384);
+            if (result) return result.value;
+        }
+        return Files::inlineThumbnail(source);
+    }, [this, id, localKey, transfer, path, epoch = m_historyEpoch](QString data) {
         m_thumbnailPending.remove(id);
-        if (epoch != m_historyEpoch) return;
-        m_thumbnails.insert(id, data);
+        const auto row = m_window.value(id);
+        if (epoch == m_historyEpoch && row["transferId"] == transfer && !row["retracted"].toBool()) {
+            m_thumbnails.insert(id, data);
+            if (!path.isEmpty()) m_thumbnails.insert(localKey, {});
+        }
         if (!m_render.isActive()) m_render.start();
+    });
+}
+void Desk::requestImagePreview(const QString &id, const QString &ticket) {
+    const auto request = ++m_imageRequest;
+    const auto card = m_window.value(id);
+    const auto transfer = card["transferId"].toString();
+    const auto peer = m_selectedDeviceId;
+    const auto unavailable = QStringLiteral("图片不可用，请确认本机已保存原图。");
+    if (!m_authenticated || !validPeer(peer) || !isId(id) || !isId(transfer) ||
+        ticket.isEmpty() || ticket.size() > 96 || card["peer"] != peer || card["retracted"].toBool() ||
+        Files::fileKind(card["fileName"].toString(), card["type"] == "folder") != "image")
+        return emit imagePreviewReady(id, ticket, {}, unavailable);
+    const auto job = m_tasks.value(transfer);
+    const bool matching = job && !job->drive && job->message == id && job->peer == peer;
+    const auto path = matching ? job->localPath : card["localPath"].toString();
+    auto detail = m_store.get("detail", id);
+    if (detail.isEmpty() && matching && job->manifest.id == transfer) detail = job->manifest.toJson();
+    if (path.isEmpty() || (detail.isEmpty() && !card.contains(imageProof)))
+        return emit imagePreviewReady(id, ticket, {}, unavailable);
+    worker([card, detail, path, unavailable] {
+        const auto source = imageSource(card, detail);
+        if (source.id.isEmpty()) return Result<QString>::fail(unavailable);
+        return localImage(source, path, 2560);
+    }, [this, request, id, ticket, transfer, peer, unavailable](Result<QString> data) {
+        if (request != m_imageRequest || m_selectedDeviceId != peer) return;
+        const auto current = m_window.value(id);
+        if (current["transferId"] != transfer || current["retracted"].toBool() || !validPeer(peer))
+            return emit imagePreviewReady(id, ticket, {}, unavailable);
+        emit imagePreviewReady(id, ticket, data.value, data.error);
     });
 }
 bool Desk::sendText(const QString &text) { return textTo(m_selectedDeviceId, text); }
@@ -667,7 +812,7 @@ void Desk::deleteLocal(const QString &id) {
     if (m_sending.contains(id) || (task && (task->active || task->parked()))) return fail(QStringLiteral("传输进行中，请先取消任务。"));
     if (!m_store.put("hidden", id, {{"at", QDateTime::currentSecsSinceEpoch()}})) return fail(m_store.lastError());
     for (const auto *kind : {"outbox", "detail", "message"}) m_store.erase(kind, id);
-    m_thumbnails.remove(id); m_window.remove(id);
+    m_thumbnails.remove(id); m_thumbnails.remove("local:" + id); m_window.remove(id);
     renderMessages(); conversations();
 }
 void Desk::retract(const QString &id) {

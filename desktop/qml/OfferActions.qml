@@ -9,8 +9,7 @@ RowLayout {
     required property var task
     property var message: ({})
     readonly property string stage: message.offerStage || ""
-    readonly property bool incoming: !!message.id && !message.mine && !message.localPath && !task.id && message.state !== "deleted"
-        && !!stage && (stage === "cloud" || (message.canAccept && ["waiting","accepted","cloud_requested","uploading"].includes(stage)))
+    readonly property bool incoming: Theme.incomingOffer(message,task)
     readonly property bool outgoing: !!task.offer && task.direction === "upload" && task.state === "waiting"
     readonly property bool canSend: outgoing && !!task.canCloud
     readonly property bool canDecline: incoming && stage === "waiting" && message.canAccept

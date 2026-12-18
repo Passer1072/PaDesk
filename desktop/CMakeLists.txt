@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PaDesk VERSION 0.2.8 LANGUAGES CXX)
+project(PaDesk VERSION 0.2.9 LANGUAGES CXX)
 include(CTest)
 include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 20)
@@ -91,6 +91,7 @@ add_library(deskcore STATIC
     src/transfers.cpp src/offers.cpp src/messages.cpp src/drafts.cpp src/history.cpp src/storage.cpp src/backup.cpp src/account.cpp
     src/media.cpp src/drive.cpp src/library.cpp src/quota.cpp
     src/remote.cpp src/remote.h src/remote_video.cpp
+    src/remotehome.cpp src/remotehome.h
     src/video.cpp src/video.h
     src/remoteprotocol.cpp src/remoteprotocol.h
     src/remotetransport.cpp src/remotetransport.h

@@ -13,13 +13,14 @@ constexpr qint64 memoryBudget = 32LL * 1024 * 1024;
 constexpr qint64 sourceTtl = 30LL * 60 * 1000;
 constexpr int maxSessions = 4;
 constexpr int maxSignals = 640;
+constexpr int refusalGraceMs = 1200;
 constexpr auto capability = "files-direct-v1";
 } // namespace
 
 struct PeerRelay::Session {
     FileLink *transport = nullptr;
     QString id, tid, mid, peer, scope;
-    bool requester = false, sending = false, ending = false;
+    bool requester = false, sending = false, ending = false, awaitingEnd = false;
     bool history = false, received = false;
     QByteArray partial;
     qsizetype total = 0;
@@ -148,7 +149,23 @@ PeerRelay::Link PeerRelay::make(bool requester, const QString &sid, const QStrin
     auto *transport = new FileLink(requester, host == "127.0.0.1" || host == "::1", this, history);
     link->transport = transport;
     m_sessions.insert(sid,link);
-    connect(transport,&FileLink::failed,this,[this,link] { if (active(link)) close(link,!link->transport->invalidFrame()); });
+    connect(transport,&FileLink::failed,this,[this,link] {
+        if (!active(link)) return;
+        if (link->transport->invalidFrame()) return close(link,false);
+        if (link->scope.isEmpty()) return close(link);
+        if (!allowed(link)) return close(link,false);
+        if (link->ending && link->sending) return; // Let the ordered refusal finish posting.
+        if (!link->requester) return close(link);
+        // Older senders close SCTP as soon as PaCore accepts their refusal.
+        // Preserve the scoped session and callback for a late authenticated end.
+        if (link->awaitingEnd) return;
+        link->awaitingEnd = true;
+        QTimer::singleShot(refusalGraceMs,this,[this,link] {
+            if (!active(link)) return;
+            link->awaitingEnd = false;
+            close(link,allowed(link));
+        });
+    });
     if (history) {
         connect(transport,&FileLink::historyFrame,this,[this,link](const QByteArray &frame) { historyFrame(link,frame); });
         if (requester) connect(transport,&FileLink::connected,this,[this,link] {
@@ -177,7 +194,7 @@ PeerRelay::Link PeerRelay::make(bool requester, const QString &sid, const QStrin
     });
     // Include waiting for sender-side authorization in the setup deadline.
     QTimer::singleShot(7000,transport,[this,link] {
-        if (active(link) && !link->transport->ready()) close(link);
+        if (active(link) && !link->ending && !link->awaitingEnd && !link->transport->ready()) close(link);
     });
     return link;
 }
@@ -188,7 +205,9 @@ void PeerRelay::deny(const Link &link) {
     // Preserve order with earlier ICE frames. The receiver treats a scoped
     // authenticated end as a refusal and never changes route on this signal.
     send(link,"end",{});
-    QTimer::singleShot(1200,this,[this,link] { if (active(link)) close(link,false); });
+    // A POST acknowledgement is not receipt by the peer. Let it close SCTP
+    // first after processing end, with a hard cap if it has gone away.
+    QTimer::singleShot(refusalGraceMs,this,[this,link] { if (active(link)) close(link,false); });
 }
 void PeerRelay::close(const Link &link,bool network) {
     if (!active(link)) return;
@@ -242,7 +261,7 @@ bool PeerRelay::fetch(const Job &job, int index, Api::Callback done, int waitMs)
             link->requested=index; link->queuedSize=job.manifest.chunkBytes(index);
             link->reply=std::move(done);
             QTimer::singleShot(waitMs,link->transport,[this,link] {
-                if (!active(link) || !link->queuedSize || !link->reply) return;
+                if (!active(link) || link->awaitingEnd || !link->queuedSize || !link->reply) return;
                 link->queuedSize=0; link->requested=-1;
                 auto callback=std::exchange(link->reply,{});
                 Response fallback; fallback.noRtcRoute=true;
@@ -262,7 +281,7 @@ bool PeerRelay::fetch(const Job &job, int index, Api::Callback done, int waitMs)
 }
 
 void PeerRelay::send(const Link &link, const QString &type, QJsonObject detail) {
-    if (!active(link)) return;
+    if (!active(link) || (link->ending && type != "end") || link->awaitingEnd) return;
     if (!allowed(link) || link->outgoing.size() >= 8) return close(link);
     const auto id = newId();
     detail["v"] = 1;
@@ -290,8 +309,11 @@ void PeerRelay::dispatch(const Link &link) {
     m_desk->m_api.post("/sessions",link->outgoing.dequeue(),[this,link](Response result) {
         if (!active(link)) return;
         link->sending = false;
-        if (!result.ok()) return close(link,result.retryable());
-        if (link->ending && link->outgoing.isEmpty()) return close(link,false);
+        if (!result.ok()) {
+            if (link->awaitingEnd && result.retryable()) return;
+            return close(link,result.retryable());
+        }
+        if (link->awaitingEnd) return;
         dispatch(link);
     });
 }
@@ -340,6 +362,7 @@ void PeerRelay::process(const QJsonObject &envelope, const QString &id, const QS
     }
     const auto link = m_sessions.value(sid);
     if (!active(link) || link->peer != peer || link->mid != mid || link->tid != tid || link->scope != scope) return;
+    if ((link->awaitingEnd || link->ending) && type != "end") return;
     if (type == "ice") link->transport->candidates(msg);
     else if (type == "answer" && link->requester) link->transport->answer(msg["sdp"].toString());
     else if (type == "end") close(link,link->scope.isEmpty());
