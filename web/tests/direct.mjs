@@ -1,4 +1,4 @@
-import {fixture,sign,action} from './fixture.mjs'
+import {archiveFixture as fixture,sign,action} from './fixture.mjs'
 import {randomBytes,createHash} from 'node:crypto'
 import fs from 'node:fs/promises'
 import assert from 'node:assert/strict'
@@ -19,7 +19,7 @@ await fixture(async({open,code,password,events,stub})=>{
     const payload=randomBytes(4*4194304+317)
     const [chooser]=await Promise.all([a.waitForEvent('filechooser'),action(a,'添加文件').click()])
     await chooser.setFiles({name,mimeType:'application/octet-stream',buffer:payload})
-    await action(a,'确认发送').click()
+    await action(a,'发送').click()
     const card=b.locator('.history .fileCard').filter({hasText:name})
     await card.waitFor({timeout:20000})
     await a.locator('.history [data-mid] [data-file]').filter({hasText:name}).waitFor()

@@ -1,6 +1,9 @@
 #include "crypto.h"
 #include "network/blockhash.h"
+#include <algorithm>
 #include <limits>
+#include <QDataStream>
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -25,11 +28,13 @@ const QByteArray profileMagic("PADESK-KEY-1");
 const QByteArray vaultAad("PaDesk-v1/device-private-and-storage-keys");
 
 #ifdef Q_OS_WIN
-QByteArray protect(const QByteArray &input, bool encrypting) {
+QByteArray protect(const QByteArray &input, bool encrypting, const QByteArray &entropy = {}) {
     DATA_BLOB src{static_cast<DWORD>(input.size()), const_cast<Byte *>(in(input))}, dst{};
+    DATA_BLOB binding{static_cast<DWORD>(entropy.size()), const_cast<Byte *>(in(entropy))};
+    auto *extra = entropy.isEmpty() ? nullptr : &binding;
     const BOOL ok = encrypting
-        ? CryptProtectData(&src, L"PaDesk device", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dst)
-        : CryptUnprotectData(&src, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dst);
+        ? CryptProtectData(&src, L"PaDesk device", extra, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dst)
+        : CryptUnprotectData(&src, nullptr, extra, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dst);
     if (!ok) return {};
     const QByteArray result(reinterpret_cast<char *>(dst.pbData), dst.cbData);
     sodium_memzero(dst.pbData, dst.cbData);
@@ -60,6 +65,15 @@ void wipe(QByteArray &bytes) {
 QByteArray sha256(const QByteArray &content) {
     return Network::BlockHash::digest(content);
 }
+QByteArray epochSecret(const QByteArray &drive, const QString &user, const QString &id, const QString &secret) {
+    if (drive.size() != 32 || !isId(user) || !isId(id) || unbase64(secret).size() != 32) return {};
+    auto context = ("padesk/epoch/v1:" + user + ":" + id + ":" + secret).toUtf8();
+    QByteArray key(32, Qt::Uninitialized);
+    const bool ok = crypto_generichash(out(key), key.size(), in(context), context.size(), in(drive), drive.size()) == 0;
+    wipe(context);
+    if (!ok) wipe(key);
+    return key;
+}
 QString fingerprint(const QByteArray &publicKey) {
     if (publicKey.size() != crypto_box_PUBLICKEYBYTES) return {};
     const auto digest = sha256(publicKey).toHex().toUpper();
@@ -80,6 +94,52 @@ QByteArray compact(const QJsonObject &object) {
 Identity::~Identity() {
     wipe(privateKey);
     wipe(storageKey);
+}
+bool SavedLogin::valid() const {
+    return expiresAt > QDateTime::currentSecsSinceEpoch() && identity.valid() &&
+           isId(accountId) && isId(deviceId) && token.size() == 64 &&
+           std::all_of(token.cbegin(), token.cend(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+QByteArray SavedLogin::seal(const QByteArray &binding) const {
+#ifdef Q_OS_WIN
+    if (!valid() || binding.size() != 32) return {};
+    QByteArray plain;
+    plain.reserve(512);
+    QDataStream stream(&plain, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_6_0);
+    stream << accountId << deviceId << expiresAt << automatic << token << identity.privateKey << identity.storageKey;
+    const auto packet = stream.status() == QDataStream::Ok ? protect(plain, true, binding) : QByteArray{};
+    wipe(plain);
+    return packet;
+#else
+    Q_UNUSED(binding)
+    return {};
+#endif
+}
+SavedLogin SavedLogin::open(const QByteArray &packet, const QByteArray &binding) {
+#ifdef Q_OS_WIN
+    if (packet.isEmpty() || packet.size() > 16384 || binding.size() != 32) return {};
+    auto plain = protect(packet, false, binding);
+    SavedLogin result;
+    if (!plain.isEmpty()) {
+        QDataStream stream(&plain, QIODevice::ReadOnly);
+        stream.setVersion(QDataStream::Qt_6_0);
+        stream >> result.accountId >> result.deviceId >> result.expiresAt >> result.automatic
+               >> result.token >> result.identity.privateKey >> result.identity.storageKey;
+        const bool parsed = stream.status() == QDataStream::Ok && stream.atEnd();
+        wipe(plain);
+        if (!parsed || result.identity.privateKey.size() != crypto_box_SECRETKEYBYTES) return {};
+        result.identity.publicKey.resize(crypto_box_PUBLICKEYBYTES);
+        crypto_scalarmult_base(out(result.identity.publicKey), in(result.identity.privateKey));
+        if (result.valid()) return result;
+    }
+#else
+    Q_UNUSED(packet)
+    Q_UNUSED(binding)
+#endif
+    return {};
 }
 Identity Identity::create() {
     Identity id;
@@ -165,20 +225,21 @@ Result<QJsonObject> Identity::openSignal(const QJsonObject &envelope, const QByt
 }
 Result<QJsonObject> Identity::openFileSignal(const QJsonObject &envelope, const QByteArray &peer) const {
     const auto invalid = Result<QJsonObject>::fail(QStringLiteral("直传信令未通过验证。"));
-    if (envelope["kind"] != "files" || envelope["payload"].toString().size() > 110000) return invalid;
+    const bool history = envelope["kind"] == "history";
+    if ((!history && envelope["kind"] != "files") || envelope["payload"].toString().size() > 110000) return invalid;
     const auto opened = openRouted(envelope, peer, "payload");
-    if (!opened || opened.value["kind"] != "files" || !isId(opened.value["sid"].toString()) ||
-        !isId(opened.value["tid"].toString()) || !isId(opened.value["mid"].toString()) ||
+    if (!opened || opened.value["kind"] != envelope["kind"] || !isId(opened.value["sid"].toString()) ||
         !opened.value["t"].isString() || opened.value["at"].toInteger() <= 0) return invalid;
+    if (history) {
+        if (opened.value.contains("tid") || opened.value.contains("mid")) return invalid;
+    } else if (!isId(opened.value["tid"].toString()) || !isId(opened.value["mid"].toString())) return invalid;
     return opened;
 }
 
-Result<QJsonObject> Identity::open(const QJsonObject &envelope, const QByteArray &peer) const {
-    const auto opened = openRouted(envelope, peer, "body");
-    if (!opened) return opened;
+Result<QJsonObject> checkedMessage(const QJsonObject &object, const QJsonObject &envelope) {
     const auto invalid = Result<QJsonObject>::fail(QStringLiteral("消息载荷格式错误。"));
-    const auto &object = opened.value;
-    if (!object["text"].isString()) return invalid;
+    if (!object["text"].isString() || object["v"].toInt() != 1 ||
+        object["id"] != envelope["id"] || !isId(object["id"].toString())) return invalid;
     const QString kind = object["kind"].toString();
     if (kind == "text") {
         if (!envelope["transfer_id"].toString().isEmpty() || object.contains("attachment")) return invalid;
@@ -189,6 +250,45 @@ Result<QJsonObject> Identity::open(const QJsonObject &envelope, const QByteArray
             object["attachment"].toObject()["id"].toString() != transfer) return invalid;
     }
     return {object, {}};
+}
+Result<QJsonObject> Identity::open(const QJsonObject &envelope, const QByteArray &peer) const {
+    const auto opened = openRouted(envelope, peer, "body");
+    return opened ? checkedMessage(opened.value, envelope) : opened;
+}
+HistoryKey HistoryKey::derive(const QString &owner, const QString &keyId, const QByteArray &drive) {
+    if (!isId(owner) || !isId(keyId) || drive.size() != keySize) return {};
+    const auto context = ("padesk/history/v1:" + owner + ":" + keyId).toUtf8();
+    QByteArray seed(crypto_box_SEEDBYTES, Qt::Uninitialized);
+    HistoryKey pair{QByteArray(crypto_box_PUBLICKEYBYTES, Qt::Uninitialized),
+                    QByteArray(crypto_box_SECRETKEYBYTES, Qt::Uninitialized)};
+    const bool ok = crypto_generichash(out(seed), seed.size(), in(context), context.size(), in(drive), drive.size()) == 0 &&
+                    crypto_box_seed_keypair(out(pair.publicKey), out(pair.secretKey), in(seed)) == 0;
+    wipe(seed);
+    return ok ? pair : HistoryKey{};
+}
+Result<QJsonObject> HistoryKey::open(const QJsonObject &wire, const QByteArray &authorKey,
+                                    const QString &owner, const QString &keyId) const {
+    const auto reject = Result<QJsonObject>::fail(QStringLiteral("聊天记录身份或内容校验失败。"));
+    const auto history = wire["history"].toObject();
+    const auto author = history["author"].toString();
+    const auto from = history["from"].toString(), to = history["to"].toString();
+    if (!isId(owner) || !isId(keyId) || !isId(from) || !isId(to) || from == to ||
+        (author != from && author != to) || history["key_id"] != keyId || wire["retracted"].toBool() ||
+        authorKey.size() != crypto_box_PUBLICKEYBYTES || unbase64(history["public_key"].toString()) != authorKey ||
+        secretKey.size() != crypto_box_SECRETKEYBYTES || wire["body"].toString().size() > 8 * 1024 * 1024)
+        return reject;
+    const auto box = unbase64(wire["body"].toString());
+    if (box.size() < crypto_box_NONCEBYTES + crypto_box_MACBYTES || box.size() > 6 * 1024 * 1024) return reject;
+    QByteArray plain(box.size() - crypto_box_NONCEBYTES - crypto_box_MACBYTES, Qt::Uninitialized);
+    const bool opened = crypto_box_open_easy(out(plain), in(box) + crypto_box_NONCEBYTES,
+        box.size() - crypto_box_NONCEBYTES, in(box), in(authorKey), in(secretKey)) == 0;
+    const auto copy = opened ? QJsonDocument::fromJson(plain).object() : QJsonObject{};
+    wipe(plain);
+    const auto message = copy["message"].toObject();
+    if (copy["v"].toInt() != 1 || copy["kind"] != "chat-history" || copy["owner"] != owner ||
+        copy["key_id"] != keyId || copy["author"] != author || message["from"] != from || message["to"] != to)
+        return reject;
+    return checkedMessage(message, wire);
 }
 
 Result<QByteArray> encrypt(const QByteArray &plain, const QByteArray &aad, const QByteArray &key) {
@@ -231,9 +331,9 @@ QByteArray decodeBootstrap(const QByteArray &raw) {
     return {};
 #endif
 }
-Result<Profile> unlockProfile(const QString &path, const QByteArray &passphrase) {
+Result<Profile> unlockProfile(const QString &path, const QByteArray &passphrase, const Identity *rewrap) {
     QByteArray raw;
-    const bool exists = QFileInfo::exists(path);
+    const bool exists = !rewrap && QFileInfo::exists(path);
     if (exists) {
         QFile file(path);
         if (QFileInfo(path).isSymLink() || !file.open(QIODevice::ReadOnly) || file.size() > 16384)
@@ -261,21 +361,23 @@ Result<Profile> unlockProfile(const QString &path, const QByteArray &passphrase)
         data.identity.publicKey.resize(crypto_box_PUBLICKEYBYTES);
         crypto_scalarmult_base(out(data.identity.publicKey), in(data.identity.privateKey));
     } else {
-        data.identity = Identity::create();
+        data.identity = rewrap ? *rewrap : Identity::create();
+        if (!data.identity.valid()) { wipe(k); return Result<Profile>::fail(QStringLiteral("本机密钥无效。")); }
         auto privateData = data.identity.privateKey + data.identity.storageKey;
         const auto box = encrypt(privateData, vaultAad, k);
         wipe(privateData);
         wipe(k);
+        if (!box) return Result<Profile>::fail(box.error);
         data.wrapped = protect(profileMagic + salt + box.value, true);
         if (data.wrapped.isEmpty()) return Result<Profile>::fail(QStringLiteral("操作系统无法保护本机密钥。"));
     }
     return {std::move(data), {}};
 }
 
-QString saveProfile(const QString &path, const QByteArray &wrapped) {
+QString saveProfile(const QString &path, const QByteArray &wrapped, bool replace) {
     if (wrapped.isEmpty()) return {};
     QSaveFile file(path);
-    if (QFileInfo::exists(path) || !file.open(QIODevice::WriteOnly))
+    if (QFileInfo(path).isSymLink() || QFileInfo::exists(path) != replace || !file.open(QIODevice::WriteOnly))
         return QStringLiteral("设备密钥已存在，或本机目录不可写。");
 #ifndef Q_OS_WIN
     if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner))

@@ -4,6 +4,7 @@ import {setTimeout as delay} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 await fixture(async({open,root,code,password,events,stub})=>{
   const p=await open(390,740,true)
+  const modern=(await (await fetch(root+'/v1/health')).json()).history_sync===1
   const user='history-qa'
   await sign(p,user,password,'移动端',code)
   await p.locator('.noPeers').waitFor()
@@ -16,7 +17,12 @@ await fixture(async({open,root,code,password,events,stub})=>{
   await sign(p,user,password,'移动端')
   const name=action(p,'书房电脑').first()
   await name.waitFor()
-  const pages=()=>events.filter(([m,u])=>m==='GET'&&u==='/v1/messages').map(([,,q])=>new URLSearchParams(q))
+  const pages=()=>{
+    const all=events.filter(([m,u])=>m==='GET'&&u===(modern?'/v1/history/index':'/v1/messages')).map(([,,q])=>new URLSearchParams(q))
+    // A backfill event can refresh the status of an existing window. Paging
+    // must still request distinct, exclusively-bounded 40-row ranges.
+    return modern?all.filter((q,i)=>all.findIndex(row=>row.get('before')===q.get('before'))===i):all
+  }
   assert.equal(pages().length,0,'no eager conversation history')
   await name.click()
   const list=p.locator('.history'),messages=list.locator('[data-mid]')
@@ -28,8 +34,8 @@ await fixture(async({open,root,code,password,events,stub})=>{
   await delay(450)
   const read=events.filter(([m,u])=>m==='POST'&&u==='/v1/messages/read')
   assert(read.length>=1&&read.length<=2)
-  const first=await other.api('/messages/'+sent[73].id)
-  const end=await other.api('/messages/'+sent.at(-1).id)
+  const first=await other.api('/messages/'+sent[73].id+(modern?'?history=1':''))
+  const end=await other.api('/messages/'+sent.at(-1).id+(modern?'?history=1':''))
   assert.equal(first.read_at,null,'an offscreen message must remain unread')
   assert(end.read_at>0)
   console.log('PASS no eager history; exactly one 40-row page. Visible messages only, batch read receipts')

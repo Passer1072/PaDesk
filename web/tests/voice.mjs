@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import {fixture,action,screenshot,sign} from './fixture.mjs'
 import fs from 'node:fs/promises'
-await fixture(async({open,code,password,events})=>{
+await fixture(async({open,code,password,events,root})=>{
+  const offers=(await (await fetch(root+'/v1/health')).json()).transfer_offers===1
   const a=await open(1160,750),b=await open(360,620,true)
   await sign(a,'test-voice',password,'书房电脑',code)
   await a.locator('.noPeers').waitFor()
@@ -39,9 +40,14 @@ await fixture(async({open,code,password,events})=>{
   await b.getByRole('heading',{name:'发送语音'}).waitFor()
   assert(!events.slice(start).some(([m,u])=>m==='POST'&&u==='/v1/messages'))
   await action(b,'确认发送').click()
+  if(offers){
+    await action(a,'接收').waitFor()
+    assert(!events.slice(start).some(([m,u])=>m==='POST'&&u==='/v1/transfers'||u.includes('/chunks/')))
+    await action(a,'接收').click()
+  }
   await action(b,'传输记录').first().click()
   await b.locator('.jobs .jobText').filter({hasText:'已归档'}).waitFor()
-  await a.locator('.history .fileCard').first().click()
+  if(!offers)await a.locator('.history .fileCard').first().click()
   await a.locator('dialog[open] audio.media').waitFor()
   // Decode in a muted media element. Only clocks and bytes are inspected.
   const state=await a.locator('audio.media').evaluate(async el=>{

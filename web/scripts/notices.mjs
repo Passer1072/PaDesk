@@ -22,5 +22,8 @@ export async function notices(){
     const heading=pkg.name+' '+pkg.version+(dependencies.includes(dir)?'':' (generated runtime helpers)')
     sections.push(heading+'\n'+'='.repeat(heading.length)+'\n\n'+body)
   }
+  const rust=await read('../desktop/licenses/account-rust.txt')
+  assert(rust.includes('opaque-ke ')&&rust.includes('argon2 '),'Missing account library notices')
+  sections.push(rust)
   return sections.join('\n\n\n')+'\n'
 }

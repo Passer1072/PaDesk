@@ -38,15 +38,20 @@ void Desk::updateDriveKey() {
         }
         if (!response.ok()) return setDriveStatus(response.error);
         auto info = response.json;
+        if (info["history_sync"].toInt() == 1 && !m_historySync) {
+            m_historySync = true;
+            emit sessionChanged();
+        }
         const auto keyId = info["key_id"].toString();
         const auto pin = m_store.get("profile", "drive-key");
         auto invalidate = [this] {
+            resetAccountHistory();
             m_driveReady = false; wipe(m_driveKey); m_driveKeyId.clear();
             setDriveStatus(keyFailure);
         };
         if (info["key_id"].isNull()) {
             // A lost or rolled-back server record must never rotate an established key.
-            if (!pin.isEmpty() || m_driveReady) return invalidate();
+            if (!pin.isEmpty() || m_driveReady || info["recovery"].isObject()) return invalidate();
             const auto candidate = randomBytes(32);
             const auto newKeyId = newId();
             const auto box = m_identity.seal(keyEnvelope(newKeyId, m_deviceId, m_deviceId, m_accountId, candidate),
@@ -64,11 +69,36 @@ void Desk::updateDriveKey() {
             return;
         }
         if (!isId(keyId) || (!pin.isEmpty() && pin["key_id"] != keyId)) return invalidate();
+        const auto recovery = info["recovery"].toObject();
+        QByteArray recovered;
+        if (!m_recoveryKey.isEmpty() && !info["recovery"].isNull() && info.contains("recovery")) {
+            if (recovery["key_id"] != keyId) return invalidate();
+            auto opened = decrypt(unbase64(recovery["body"].toString()),
+                ("padesk/recovery/v1:" + m_accountId + ":" + keyId).toUtf8(),m_recoveryKey);
+            if (!opened || opened.value.size()!=32 || (!pin.isEmpty() &&
+                pin["hash"] != QString::fromLatin1(sha256(opened.value).toHex()))) return invalidate();
+            recovered = std::move(opened.value);
+        }
         auto envelope = info["envelope"].toObject();
         if (envelope.isEmpty()) {
+            resetAccountHistory();
             m_driveReady = false;
             wipe(m_driveKey);
             m_driveKeyId.clear();
+            if (recovered.size()==32) {
+                const auto box = m_identity.seal(keyEnvelope(keyId,m_deviceId,m_deviceId,m_accountId,recovered),
+                                                 m_identity.publicKey);
+                wipe(recovered);
+                if (!box) return invalidate();
+                m_keyPending = true;
+                m_api.post("/drive/recover",{{"key_id",keyId},{"body",QString::fromLatin1(box.value)}},
+                           [this](Response r) {
+                    m_keyPending = false;
+                    if (r.ok()) updateDriveKey();
+                    else setDriveStatus(r.error);
+                });
+                return;
+            }
             setDriveStatus(waiting);
             QTimer::singleShot(4000, this, [this, epoch = m_epoch] {
                 if (epoch == m_epoch && !m_driveReady && !m_keyPending && m_driveStatus == waiting) updateDriveKey();
@@ -95,12 +125,51 @@ void Desk::updateDriveKey() {
         }
         envelope["key_id"] = keyId;
         auto unlocked = m_identity.openDriveKey(envelope, publicKey, m_accountId);
-        if (!unlocked) return invalidate();
+        if (!unlocked || (!recovered.isEmpty() && unlocked.value != recovered)) return invalidate();
+        wipe(recovered);
         const auto digest = QString::fromLatin1(sha256(unlocked.value).toHex());
         if (!pin.isEmpty() && pin["hash"] != digest) return invalidate();
         if (pin.isEmpty() && !m_store.put("profile", "drive-key", {{"key_id", keyId}, {"hash", digest}}))
             return invalidate();
-        enableDrive(keyId, unlocked.value);
+        QHash<QString,QByteArray> keys{{keyId,unlocked.value}};
+        QString active = keyId;
+        if (info.contains("epochs") && !info["epochs"].isArray()) return invalidate();
+        for (const auto &v : info["epochs"].toArray()) {
+            const auto row = v.toObject();
+            const auto id = row["key_id"].toString();
+            const auto secret = epochSecret(unlocked.value, m_accountId, id, row["secret"].toString());
+            if (secret.size() != 32 || keys.contains(id)) return invalidate();
+            const auto hash = QString::fromLatin1(sha256(secret).toHex());
+            const auto known = m_store.get("epoch", id);
+            if ((!known.isEmpty() && known["hash"] != hash) || (known.isEmpty() && !m_store.put("epoch",id,{{"hash",hash}})))
+                return invalidate();
+            keys.insert(id,secret);
+            if (active == keyId) active = id;
+        }
+        const auto previous = m_store.get("profile","last-epoch");
+        if (!previous.isEmpty() && (!keys.contains(previous["id"].toString()) || previous["size"].toInteger() > keys.size() ||
+            (previous["size"].toInteger() == keys.size() && previous["id"] != active))) return invalidate();
+        if (previous["id"] != active && !m_store.put("profile","last-epoch",{{"id",active},{"size",int(keys.size())}}))
+            return invalidate();
+        if (m_driveKeyId != active) {
+            m_historyReady = false;
+            wipe(m_accountHistory.secretKey);
+            m_accountHistory = {};
+        }
+        m_initialKeyId = keyId;
+        m_epochKeys = std::move(keys);
+        enableDrive(active, m_epochKeys.value(active));
+        if (info["recovery"].isNull() && !m_recoveryKey.isEmpty() && !m_recoveryPosting) {
+            const auto bundle = makeRecovery(m_recoveryKey);
+            if (bundle.isEmpty()) return invalidate();
+            m_recoveryPosting = true;
+            m_api.post("/drive/recovery",bundle,[this](Response r) {
+                m_recoveryPosting = false;
+                if (r.status == 409) updateDriveKey();
+                else if (!r.ok()) setDriveStatus(QStringLiteral("账号恢复密钥未保存，请稍后重试同步。"));
+            });
+        }
+        configureHistory(info);
         for (const auto &v : info["missing"].toArray()) shareDriveKey(v.toString());
     });
 }
@@ -115,11 +184,11 @@ void Desk::enableDrive(const QString &keyId, const QByteArray &key) {
 void Desk::shareDriveKey(const QString &peer) {
     if (!m_driveReady || !validPeer(peer) || !m_peers.value(peer)["mine"].toBool() ||
         m_keySending.contains(peer) || m_keySending.size() >= 4) return;
-    const auto payload = keyEnvelope(m_driveKeyId, m_deviceId, peer, m_accountId, m_driveKey);
+    const auto payload = keyEnvelope(m_initialKeyId, m_deviceId, peer, m_accountId, m_epochKeys.value(m_initialKeyId));
     const auto sealed = m_identity.seal(payload, m_keys.value(peer));
     if (!sealed) return;
     m_keySending.insert(peer);
-    m_api.post("/drive/key", {{"key_id", m_driveKeyId}, {"to", peer},
+    m_api.post("/drive/key", {{"key_id", m_initialKeyId}, {"to", peer},
         {"body", QString::fromLatin1(sealed.value)}}, [this, peer](Response r) {
         m_keySending.remove(peer);
         if (!r.ok() && r.status != 409) setDriveStatus(QStringLiteral("其他设备的云盘授权将在下次同步时重试。"));
@@ -127,9 +196,10 @@ void Desk::shareDriveKey(const QString &peer) {
 }
 Result<QJsonObject> Desk::unpackEntry(const QString &id, const QJsonObject &wire) const {
     const auto invalid = Result<QJsonObject>::fail(malformed);
-    if (!m_driveReady || !isId(id) || wire["id"] != id || wire["key_id"] != m_driveKeyId ||
+    const auto epoch = wire["key_id"].toString();
+    if (!m_driveReady || !isId(id) || wire["id"] != id || !m_epochKeys.contains(epoch) ||
         wire["body"].toString().size() > 8 * 1024 * 1024) return invalid;
-    const auto plain = decrypt(unbase64(wire["body"].toString()), entryAad(m_accountId, id, m_driveKeyId), m_driveKey);
+    const auto plain = decrypt(unbase64(wire["body"].toString()), entryAad(m_accountId, id, epoch), m_epochKeys.value(epoch));
     if (!plain) return invalid;
     const auto data = QJsonDocument::fromJson(plain.value).object();
     const auto manifest = data["attachment"].toObject();
@@ -145,7 +215,7 @@ void Desk::publishDriveEntry(const Task &job) {
     if (!m_driveReady || m_driveKey.size() != 32)
         return transferError(job, QStringLiteral("云盘密钥尚未同步。"));
     auto wire = m_store.get("pending-entry", job->id);
-    if (wire.isEmpty()) {
+    if (wire.isEmpty() || wire["key_id"] != m_driveKeyId) {
         const QJsonObject payload{{"v", 1}, {"id", job->id}, {"kind", job->kind},
                                   {"attachment", job->manifest.toJson()}};
         const auto box = encrypt(compact(payload), entryAad(m_accountId, job->id, m_driveKeyId), m_driveKey);
@@ -174,7 +244,14 @@ void Desk::completeDriveUpload(const Task &job) {
         {"size", job->size}, {"type", job->kind}, {"localPath", job->source}, {"state", "hosted"},
         {"created", job->created}, {"key_id", m_driveKeyId}};
     if (!saveDriveCard(card)) return transferError(job, m_store.lastError());
-    if (!job->drive) return submitChatAttachment(job);
+    if (!job->drive && !job->offer) return submitChatAttachment(job);
+    if (job->offer) {
+        auto message = m_store.get("message", job->message);
+        if (message["transferId"] == job->id && !message["retracted"].toBool()) {
+            message["state"] = "hosted"; message["localPath"] = job->source;
+            message["offerStage"] = "cloud"; saveMessage(message);
+        }
+    }
     job->localPath = job->source;
     job->committed = true;
     job->active = false; job->done = job->size; job->speed = 0;

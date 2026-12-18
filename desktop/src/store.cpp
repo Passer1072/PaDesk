@@ -112,4 +112,27 @@ QList<QJsonObject> Store::list(const QString &kind, const QString &peer, int lim
     }
     return result;
 }
+QList<QJsonObject> Store::earlier(const QString &peer, qint64 before, int limit) const {
+    QList<QJsonObject> result;
+    if (!isOpen() || !isId(peer) || before <= 0 || limit < 1 || limit > 41) return result;
+    QSqlQuery q(m_db);
+    q.prepare("SELECT id,ord,payload FROM records WHERE kind='message' AND peer=? AND ord<? ORDER BY ord DESC,id DESC LIMIT ?");
+    q.addBindValue(peer);
+    q.addBindValue(before);
+    q.addBindValue(limit);
+    if (!q.exec()) { m_error = storageError; return result; }
+    while (q.next()) {
+        const auto row = decode("message", q.value(0).toString(), peer, q.value(1).toLongLong(), q.value(2).toByteArray());
+        if (!row.isEmpty()) result.append(row);
+    }
+    return result;
+}
+qint64 Store::bytes(const QString &kind) const {
+    if (!isOpen()) return 0;
+    QSqlQuery q(m_db);
+    q.prepare("SELECT coalesce(sum(length(payload)),0) FROM records WHERE kind=?");
+    q.addBindValue(kind);
+    if (!q.exec() || !q.next()) { m_error = storageError; return 0; }
+    return q.value(0).toLongLong();
+}
 } // namespace PaDesk

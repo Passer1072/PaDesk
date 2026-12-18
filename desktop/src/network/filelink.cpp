@@ -21,6 +21,7 @@ constexpr int connectMs = 6500;
 constexpr int idleMs = 40000;
 constexpr int progressMs = 10000;
 constexpr auto label = "padesk-files-v1";
+constexpr auto historyLabel = "padesk-history-v1";
 } // namespace
 
 struct FileLink::Wire final : public std::enable_shared_from_this<Wire> {
@@ -29,6 +30,7 @@ struct FileLink::Wire final : public std::enable_shared_from_this<Wire> {
     Channel channel;
     std::atomic<qsizetype> pending{0};
     std::atomic_bool overflow{false};
+    bool history = false;
 
     template<class Work>
     static void post(const std::weak_ptr<Wire> &weak, Work work) {
@@ -43,8 +45,8 @@ struct FileLink::Wire final : public std::enable_shared_from_this<Wire> {
 
     void attach(const Channel &dc) {
         const auto policy = dc->reliability();
-        if (channel || dc->label() != label || policy.unordered ||
-            policy.maxPacketLifeTime || policy.maxRetransmits) return owner->fail();
+        if (channel || dc->label() != (history ? historyLabel : label) || policy.unordered ||
+            policy.maxPacketLifeTime || policy.maxRetransmits) return owner->rejectFrame();
         channel = dc;
         const auto weak = weak_from_this();
         auto closed = [weak] { post(weak, [](FileLink &link) { link.fail(); }); };
@@ -62,7 +64,7 @@ struct FileLink::Wire final : public std::enable_shared_from_this<Wire> {
             const auto n = qsizetype(std::visit([](const auto &msg) { return msg.size(); }, data));
             const auto cost = n + 160;
             if (n <= 0 || n > (binary ? frameSize : 512) ||
-                state->pending.fetch_add(cost) + cost > maxChunk + 192 * 1024) {
+                state->pending.fetch_add(cost) + cost > (state->history ? 17 * 1024 * 1024 : maxChunk + 192 * 1024)) {
                 if (!state->overflow.exchange(true)) post(weak, [](FileLink &link) { link.fail(); });
                 return;
             }
@@ -78,8 +80,8 @@ struct FileLink::Wire final : public std::enable_shared_from_this<Wire> {
     }
 };
 
-FileLink::FileLink(bool requester, bool loopback, QObject *parent)
-    : QObject(parent), m_requester(requester), m_loopback(loopback) {
+FileLink::FileLink(bool requester, bool loopback, QObject *parent, bool history)
+    : QObject(parent), m_requester(requester), m_loopback(loopback), m_history(history) {
     m_lifetime.setSingleShot(true);
     m_batch.setSingleShot(true);
     m_drain.setSingleShot(true);
@@ -90,11 +92,12 @@ FileLink::FileLink(bool requester, bool loopback, QObject *parent)
 FileLink::~FileLink() { close(); }
 
 void FileLink::begin(const QString &remoteOffer) {
-    if (m_closed || m_wire || m_requester != remoteOffer.isEmpty()) return fail();
+    if (m_closed || m_wire || m_requester != remoteOffer.isEmpty()) return rejectFrame();
     m_lifetime.start(connectMs);
     try {
         auto state = std::make_shared<Wire>();
         state->owner = this;
+        state->history = m_history;
         m_wire = state;
         const std::weak_ptr<Wire> weak = state;
         rtc::Configuration config;
@@ -110,7 +113,7 @@ void FileLink::begin(const QString &remoteOffer) {
         });
         pc->onLocalDescription([weak](rtc::Description description) {
             Wire::post(weak, [sdp = QString::fromStdString(description.generateSdp())](FileLink &link) {
-                if (link.m_local || sdp.isEmpty() || sdp.size() > 65536) return link.fail();
+                if (link.m_local || sdp.isEmpty() || sdp.size() > 65536) return link.rejectFrame();
                 link.m_local = true;
                 emit link.localSignal(link.m_requester ? "offer" : "answer", {{"sdp", sdp}});
                 if (!link.m_closed && (!link.m_localIce.isEmpty() || link.m_gathered)) link.m_batch.start(0);
@@ -120,7 +123,7 @@ void FileLink::begin(const QString &remoteOffer) {
             Wire::post(weak, [raw = QString::fromStdString(candidate.candidate()),
                               mid = QString::fromStdString(candidate.mid())](FileLink &link) {
                 if (link.ready() || link.m_sentEnd || !safeCandidate(raw, link.m_loopback)) return;
-                if (link.m_localIce.size() >= 64) return link.fail();
+                if (link.m_localIce.size() >= 64) return link.rejectFrame();
                 link.m_localIce.append(QJsonObject{{"candidate", raw}, {"sdpMid", mid},
                                                    {"sdpMLineIndex", 0}});
                 if (link.m_local && !link.m_batch.isActive()) link.m_batch.start(12);
@@ -135,13 +138,13 @@ void FileLink::begin(const QString &remoteOffer) {
         pc->onDataChannel([weak](Channel channel) {
             Wire::post(weak, [channel = std::move(channel)](FileLink &link) {
                 try {
-                    if (link.m_requester) return link.fail();
+                    if (link.m_requester) return link.rejectFrame();
                     link.m_wire->attach(channel);
                 } catch (...) { link.fail(); }
             });
         });
         if (m_requester) {
-            state->attach(pc->createDataChannel(label));
+            state->attach(pc->createDataChannel(m_history ? historyLabel : label));
             pc->setLocalDescription(rtc::Description::Type::Offer);
         } else {
             applyRemote(remoteOffer);
@@ -152,7 +155,7 @@ void FileLink::begin(const QString &remoteOffer) {
 
 void FileLink::applyRemote(const QString &sdp) {
     const auto clean = filterCandidates(sdp, m_loopback);
-    if (clean.isEmpty() || m_remote || !m_wire) return fail();
+    if (clean.isEmpty() || m_remote || !m_wire) return rejectFrame();
     rtc::Description description(clean.toStdString(), m_requester ?
         rtc::Description::Type::Answer : rtc::Description::Type::Offer);
     const auto fingerprint = description.fingerprint();
@@ -162,31 +165,31 @@ void FileLink::applyRemote(const QString &sdp) {
         !fingerprint || fingerprint->algorithm < rtc::CertificateFingerprint::Algorithm::Sha256 ||
         !description.iceUfrag() || description.iceUfrag()->size() < 4 ||
         description.iceUfrag()->size() > 256 || !description.icePwd() ||
-        description.icePwd()->size() < 22 || description.icePwd()->size() > 256) return fail();
+        description.icePwd()->size() < 22 || description.icePwd()->size() > 256) return rejectFrame();
     m_mid = QString::fromStdString(description.application()->mid());
-    if (m_mid.isEmpty() || m_mid.size() > 64) return fail();
+    if (m_mid.isEmpty() || m_mid.size() > 64) return rejectFrame();
     m_wire->peer->setRemoteDescription(std::move(description));
     m_remote = true;
     flushRemote();
 }
 
 void FileLink::answer(const QString &sdp) {
-    if (!m_requester || !m_wire || !m_local || m_closed) return fail();
+    if (!m_requester || !m_wire || !m_local || m_closed) return rejectFrame();
     try { applyRemote(sdp); }
     catch (...) { fail(); }
 }
 
 void FileLink::candidates(const QJsonObject &payload) {
     if (m_closed || ready()) return;
-    if (!payload["candidates"].isArray() || !payload["complete"].isBool()) return fail();
+    if (!payload["candidates"].isArray() || !payload["complete"].isBool()) return rejectFrame();
     const auto values = payload["candidates"].toArray();
-    if (values.size() > 16) return fail();
+    if (values.size() > 16) return rejectFrame();
     for (const auto &v : values) {
         const auto ice = v.toObject();
         const auto raw = ice["candidate"].toString();
         if (m_seen.contains(raw) || !safeCandidate(raw, m_loopback)) continue;
         if (m_seen.size() >= 64 || ice["sdpMLineIndex"].toInt(-1) != 0 ||
-            ice["sdpMid"].toString().size() > 64) return fail();
+            ice["sdpMid"].toString().size() > 64) return rejectFrame();
         m_seen.insert(raw);
         m_remoteIce.append(ice);
     }
@@ -197,7 +200,7 @@ void FileLink::flushRemote() {
     try {
         for (const auto &v : std::as_const(m_remoteIce)) {
             const auto ice = v.toObject();
-            if (ice["sdpMid"].toString() != m_mid) return fail();
+            if (ice["sdpMid"].toString() != m_mid) return rejectFrame();
             rtc::Candidate c(ice["candidate"].toString().toStdString(), m_mid.toStdString());
             if (c.transportType() != rtc::Candidate::TransportType::Udp ||
                 (!c.isResolved() && !c.resolve(rtc::Candidate::ResolveMode::Simple))) continue;
@@ -239,9 +242,15 @@ bool FileLink::request(int index, qint64 bytes) {
 
 void FileLink::handle(bool binary, QByteArray bytes) {
     if (!ready()) return fail();
+    if (m_history) {
+        if (!binary || bytes.isEmpty() || bytes.size() > 16384) return rejectFrame();
+        m_lifetime.start(progressMs);
+        emit historyFrame(bytes);
+        return;
+    }
     if (binary) {
         if (!m_requester || m_hash.isEmpty() || m_index < 0 ||
-            bytes.size() > m_expected - m_cipher.size()) return fail();
+            bytes.size() > m_expected - m_cipher.size()) return rejectFrame();
         m_lifetime.start(progressMs);
         m_cipher.append(bytes);
         if (m_cipher.size() == m_expected) {
@@ -260,7 +269,7 @@ void FileLink::handle(bool binary, QByteArray bytes) {
     const auto head = QJsonDocument::fromJson(bytes).object();
     if (!m_requester) {
         const auto index = head["get"].toInt(-1);
-        if (m_index >= 0 || head.size() != 1 || index < 0) return fail();
+        if (m_index >= 0 || head.size() != 1 || index < 0) return rejectFrame();
         m_index = index;
         m_lifetime.start(progressMs);
         emit requested(index);
@@ -270,7 +279,7 @@ void FileLink::handle(bool binary, QByteArray bytes) {
     const auto digest = head["sha"].toString();
     if (!m_hash.isEmpty() || m_index < 0 || head.size() != 3 ||
         head["index"].toInt(-1) != m_index || head["size"].toInteger(-1) != m_expected ||
-        !validHash.match(digest).hasMatch()) return fail();
+        !validHash.match(digest).hasMatch()) return rejectFrame();
     m_hash = digest.toLatin1();
     m_cipher.reserve(m_expected);
     m_lifetime.start(progressMs);
@@ -278,7 +287,7 @@ void FileLink::handle(bool binary, QByteArray bytes) {
 
 void FileLink::reply(int index, const QByteArray &cipher, const QByteArray &hash) {
     if (!ready() || m_requester || index < 0 || index != m_index || !m_cipher.isEmpty() ||
-        cipher.size() < 41 || cipher.size() > maxChunk || hash.size() != 64) return fail();
+        cipher.size() < 41 || cipher.size() > maxChunk || hash.size() != 64) return rejectFrame();
     m_cipher = cipher;
     m_sent = 0;
     try {
@@ -288,10 +297,23 @@ void FileLink::reply(int index, const QByteArray &cipher, const QByteArray &hash
     } catch (...) { fail(); }
 }
 
+void FileLink::sendHistory(QList<QByteArray> frames) {
+    if (!m_history || !ready() || !m_frames.isEmpty() || frames.isEmpty()) return rejectFrame();
+    m_frames = std::move(frames);
+    drain();
+}
 void FileLink::drain() {
-    if (!ready() || m_requester || m_cipher.isEmpty()) return;
+    if (!ready() || (m_history ? m_frames.isEmpty() : (m_requester || m_cipher.isEmpty()))) return;
     const auto &channel = m_wire->channel;
     try {
+        while (!m_frames.isEmpty()) {
+            const auto &frame = m_frames.constFirst();
+            if (frame.isEmpty() || frame.size() > 16384) return rejectFrame();
+            if (channel->bufferedAmount() > sendWindow - size_t(frame.size())) { m_drain.start(35); return; }
+            channel->send(reinterpret_cast<const rtc::byte *>(frame.constData()), size_t(frame.size()));
+            m_frames.removeFirst();
+            m_lifetime.start(progressMs);
+        }
         while (m_sent < m_cipher.size()) {
             const auto n = qMin<qsizetype>(frameSize, m_cipher.size() - m_sent);
             if (channel->bufferedAmount() > sendWindow - size_t(n)) {
@@ -312,6 +334,7 @@ void FileLink::drain() {
 }
 
 void FileLink::close() {
+    m_frames.clear();
     m_open = false;
     m_closed = true;
     m_batch.stop();

@@ -12,13 +12,17 @@ Rectangle {
     readonly property bool running: Theme.running(transferState)
     readonly property bool ongoing: running || transferState === "paused"
     readonly property bool voice: message.type === "voice" && !!message.localPath && desk.audioAvailable
-    readonly property bool canDownload: !message.localPath && (transferState === "received" || (task.direction === "download" && transferState === "canceled"))
-    readonly property bool saved: !!message.localPath && !running
-    readonly property bool narrow: width < 295
+    readonly property bool canDownload: !message.localPath && (!message.offerStage || (message.mine && transferState === "hosted")) && (transferState === "received" || transferState === "hosted"
+        || (task.direction === "download" && transferState === "canceled"))
+    readonly property bool saved: !!message.localPath && !running && !["direct","waiting","paused","failed"].includes(transferState)
+    readonly property string offerText: Theme.offerText(task,message)
+    readonly property bool narrow: width < 295 || host.low
     readonly property real done: Theme.percent(task.progress ?? message.progress)
     readonly property string thumb: String(message.thumbnailUrl || "")
-    readonly property bool hasImage: Theme.isThumbnail(thumb) && Theme.fileIcon(message) === "image"
-    height: lines.implicitHeight + (narrow ? 20 : 25)
+    // Keep the small thumbnail in FileGlyph when a preview would push the
+    // filename outside the visible chat area.
+    readonly property bool hasImage: !host.low && Theme.isThumbnail(thumb) && Theme.fileIcon(message) === "image"
+    height: lines.implicitHeight + (host.low ? 16 : narrow ? 20 : 25)
     color: Theme.panel
     radius: Theme.rail ? 10 : 14
     border.color: Theme.line
@@ -32,7 +36,7 @@ Rectangle {
         id: lines
         anchors.centerIn: parent
         width: parent.width - (card.narrow ? 20 : 27)
-        spacing: 10
+        spacing: card.host.low ? 5 : 10
         AbstractButton {
             visible: card.hasImage
             Layout.fillWidth: true
@@ -109,10 +113,13 @@ Rectangle {
             Layout.fillWidth: true
             Ink {
                 Layout.fillWidth: true
-                text: card.transferState === "hosted" ? "已归档"
+                text: card.offerText || (card.transferState === "hosted" ? "已归档"
                       : card.transferState === "deleted" ? "核心副本已删除"
                       : card.canDownload ? "可下载至本机"
-                      : Theme.stateText(card.transferState) + (card.ongoing ? " · " + Math.floor(card.done * 100) + "%" : "")
+                      : card.running && card.task.smallFallback ? "备用通道 · " + Math.floor(card.done * 100) + "%"
+                      : Theme.stateText(card.transferState) + (card.ongoing ? " · " + Math.floor(card.done * 100) + "%" : ""))
+                Layout.minimumWidth: 1
+                wrapMode: Text.Wrap
                 color: card.transferState === "failed" ? Theme.bad : card.transferState === "deleted" ? Theme.muted : Theme.accent
                 font.pixelSize: 12
                 font.weight: Font.Medium
@@ -122,6 +129,7 @@ Rectangle {
                 color: Theme.muted; font.pixelSize: 12
                 text: card.task.speedText || ""
             }
+            OfferActions { task: card.task; message: card.message }
         }
     }
     TapHandler { acceptedButtons: Qt.RightButton; onTapped: card.host.messageMenu(card.message) }

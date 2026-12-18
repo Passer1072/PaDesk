@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(PaDesk VERSION 0.2.4 LANGUAGES CXX)
+project(PaDesk VERSION 0.2.8 LANGUAGES CXX)
 include(CTest)
 include(GNUInstallDirs)
 set(CMAKE_CXX_STANDARD 20)
@@ -87,7 +87,9 @@ add_library(deskcore STATIC
     src/store.cpp src/store.h
     src/api.cpp src/api.h
     src/desk.cpp src/desk.h
-    src/transfers.cpp src/messages.cpp src/media.cpp src/drive.cpp src/library.cpp src/quota.cpp
+    src/startup.cpp src/startup.h
+    src/transfers.cpp src/offers.cpp src/messages.cpp src/drafts.cpp src/history.cpp src/storage.cpp src/backup.cpp src/account.cpp
+    src/media.cpp src/drive.cpp src/library.cpp src/quota.cpp
     src/remote.cpp src/remote.h src/remote_video.cpp
     src/video.cpp src/video.h
     src/remoteprotocol.cpp src/remoteprotocol.h
@@ -95,6 +97,24 @@ add_library(deskcore STATIC
     src/remotehost.cpp src/remotehost.h
 )
 target_include_directories(deskcore PUBLIC src)
+set(PADESK_ACCOUNT_LIBRARY "" CACHE FILEPATH "Prebuilt PaDesk account static library")
+set(PADESK_ACCOUNT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../account/include" CACHE PATH "PaDesk account C ABI headers")
+option(PADESK_REQUIRE_ACCOUNT "Require the shared OPAQUE account engine" OFF)
+if(PADESK_ACCOUNT_LIBRARY)
+    if(NOT EXISTS "${PADESK_ACCOUNT_LIBRARY}")
+        message(FATAL_ERROR "PADESK_ACCOUNT_LIBRARY not found")
+    endif()
+    target_compile_definitions(deskcore PUBLIC PADESK_HAS_ACCOUNT=1)
+    target_include_directories(deskcore PRIVATE "${PADESK_ACCOUNT_INCLUDE_DIR}")
+    target_link_libraries(deskcore PRIVATE "${PADESK_ACCOUNT_LIBRARY}")
+    if(WIN32)
+        target_link_libraries(deskcore PRIVATE bcrypt advapi32 kernel32 ntdll userenv ws2_32 dbghelp)
+    elseif(UNIX)
+        target_link_libraries(deskcore PRIVATE m rt pthread gcc_s util dl)
+    endif()
+elseif(PADESK_REQUIRE_ACCOUNT)
+    message(FATAL_ERROR "Set PADESK_ACCOUNT_LIBRARY to a compiled account library")
+endif()
 target_compile_definitions(deskcore PRIVATE
     PADESK_PUBLIC_URL="${PADESK_PUBLIC_URL}"
     PADESK_LAN_URL="${PADESK_LAN_URL}"
@@ -121,7 +141,7 @@ if(WIN32)
     target_compile_definitions(deskcore PRIVATE PADESK_CORE_HOST_KEY="${_core_key}")
     target_sources(deskcore PRIVATE src/terminal.cpp src/terminal.h)
     target_link_libraries(deskcore PUBLIC Qt6::WebSockets PRIVATE iphlpapi)
-    target_link_libraries(deskcore PRIVATE crypt32 d3d11 dxgi wtsapi32 user32 gdi32 advapi32)
+    target_link_libraries(deskcore PRIVATE crypt32 shell32 ole32 uuid d3d11 dxgi wtsapi32 user32 gdi32 advapi32)
     option(PADESK_MF "Enable low-latency native H.264 and D3D11 video processing" ON)
     if(PADESK_MF)
         target_sources(deskcore PRIVATE src/video_mf.cpp src/video_d3d11.inl)
@@ -158,6 +178,11 @@ endif()
 if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     if(WIN32)
+        add_executable(startup_tests tests/test_startup.cpp src/startup.cpp src/startup.h)
+        target_include_directories(startup_tests PRIVATE src)
+        target_link_libraries(startup_tests PRIVATE Qt6::Core Qt6::Test shell32 ole32 uuid)
+        padesk_target(startup_tests)
+        add_test(NAME desktop_startup COMMAND startup_tests)
         add_executable(terminal_wire EXCLUDE_FROM_ALL tests/terminal_wire.cpp)
         target_link_libraries(terminal_wire PRIVATE deskcore)
         target_compile_definitions(terminal_wire PRIVATE PADESK_LAN_CERT_SHA256="${PADESK_LAN_CERT_SHA256}"

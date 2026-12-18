@@ -217,6 +217,7 @@ private slots:
         env.insert("PACORE_LISTEN",address);
         env.insert("PACORE_BOOTSTRAP_CODE",bootstrap);
         env.insert("PACORE_FLOOR_BYTES","0");
+        env.insert("PACORE_MEMBER_BYTES","6000000");
         server.proc.setProcessEnvironment(env);
         server.proc.setWorkingDirectory(dir.path());
         server.proc.setStandardOutputFile(QProcess::nullDevice());
@@ -248,6 +249,80 @@ private slots:
                                   receive.selectedDevice()["online"].toBool(),5000);
         QVERIFY(!send.selectedDevice()["directAllowed"].toBool());
         QVERIFY(!receive.selectedDevice()["directAllowed"].toBool());
+        if (send.transferOffers()) {
+            // No permanent consent, even for the multi-block transfer. The
+            // last test reverses direction to use the small member quota.
+            for (const auto &scenario : {"multi","empty","immediate","decline","changed","timeout","quota"}) {
+                const QString kind = scenario;
+                const bool quota = kind == "quota";
+                Desk &source = quota ? receive : send;
+                Desk &sink = quota ? send : receive;
+                const auto file = kind + ".bin";
+                const auto path = dir.filePath(file);
+                const auto data = randomBytes(kind == "empty" ? 0 : kind == "multi" ? 43300000 :
+                                              quota ? 6100000 : kind == "timeout" ? 5000000 : 219000);
+                QVERIFY(save(path,data));
+                const auto reserved = source.reservedBytes();
+                QElapsedTimer elapsed;
+                elapsed.start();
+                source.sendFilesTo({QUrl::fromLocalFile(path)},sink.deviceId());
+                auto sender = [&] {return row(source.transfers(),"fileName",file);};
+                auto receiver = [&] {return row(sink.transfers(),"fileName",file);};
+                QVERIFY(serviceEventsUntil([&] {return sender()["state"]=="waiting" && sender()["peerOnline"].toBool();},12000));
+                QCOMPARE(source.reservedBytes(),reserved);
+                QCOMPARE(sender()["canCloud"].toBool(),!quota);
+                const auto mid=sender()["messageId"].toString(),tid=sender()["id"].toString();
+                QTRY_VERIFY_WITH_TIMEOUT(!row(sink.messages(),"id",mid).isEmpty(),7000);
+                QVERIFY(receiver().isEmpty());
+                const auto seq=row(sink.messages(),"id",mid)["seq"].toLongLong();
+                if (kind=="decline") {
+                    sink.declineAttachment(mid);
+                    QTRY_COMPARE_WITH_TIMEOUT(sender()["state"].toString(),QString("declined"),12000);
+                    QVERIFY(receiver().isEmpty()); continue;
+                }
+                if (kind=="changed") QVERIFY(save(path,QByteArray(data.size(),'x')));
+                if (kind=="timeout") {
+                    source.pauseTransfer(tid);
+                    QTRY_COMPARE_WITH_TIMEOUT(sender()["state"].toString(),QString("paused"),5000);
+                }
+                if (kind=="immediate" || quota) {
+                    source.sendImmediately(tid);
+                    if (!quota) QTRY_COMPARE_WITH_TIMEOUT(sender()["state"].toString(),QString("hosted"),12000);
+                    else QCOMPARE(sender()["state"].toString(),QString("waiting"));
+                    QVERIFY(receiver().isEmpty());
+                }
+                sink.download(mid);
+                if (kind=="changed") {
+                    QTRY_COMPARE_WITH_TIMEOUT(receiver()["state"].toString(),QString("failed"),12000);
+                    QCOMPARE(receiver()["directBytes"].toLongLong(),0);
+                    QCOMPARE(source.reservedBytes(),reserved);
+                    source.cancelTransfer(tid);
+                    continue;
+                }
+                if (kind=="timeout") {
+                    QTRY_COMPARE_WITH_TIMEOUT(receiver()["state"].toString(),QString("cloudWait"),14000);
+                    QCOMPARE(sender()["state"].toString(),QString("paused"));
+                    QCOMPARE(source.reservedBytes(),reserved);
+                    source.resumeTransfer(tid);
+                }
+                QVERIFY(serviceEventsUntil([&] {return receiver()["state"]=="saved";},45000));
+                const auto direct=receiver()["directBytes"].toLongLong();
+                QCOMPARE(direct,kind=="immediate" || kind=="timeout" ? 0 : data.size());
+                QFile output(receiver()["localPath"].toString());
+                QVERIFY(output.open(QIODevice::ReadOnly));
+                QVERIFY(sha256(output.readAll())==sha256(data));
+                const auto delivery=elapsed.elapsed();
+                QVERIFY(serviceEventsUntil([&] {return sender()["state"]==(quota?"delivered":"hosted");},45000));
+                QVERIFY(!source.selectedDevice()["directAllowed"].toBool());
+                QVERIFY(!sink.selectedDevice()["directAllowed"].toBool());
+                QCOMPARE(row(sink.messages(),"id",mid)["seq"].toLongLong(),seq);
+                if (quota) QCOMPARE(source.reservedBytes(),reserved);
+                qInfo() << "Offer" << kind << "payload" << data.size() << "direct" << direct
+                        << "saved_ms" << delivery << "completed_ms" << elapsed.elapsed();
+            }
+            receive.logout(); send.logout();
+            return;
+        }
         send.setDirectAllowed(receive.deviceId(),true);
         QTRY_VERIFY_WITH_TIMEOUT(send.selectedDevice()["directRequested"].toBool(),5000);
         QVERIFY(!send.selectedDevice()["directAllowed"].toBool());

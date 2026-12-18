@@ -72,9 +72,9 @@ void close(Client &a) {
     check(a.inView("openAccount"),"account panel blocked workspace");
 }
 void layout(Client &a,const QString &name) {
-    a.shot(name);
+    a.nextFrame(name);
+    const auto image = a.shot(name);
     for (auto key : {"quotaCapacity","quotaUnassigned","refreshQuotas","quotaMembersList"}) a.fits(key);
-    const auto image = a.w->grabWindow();
     a.checkIcon("refreshQuotas",image);
     for (const auto *k : {"quotaCapacity","quotaUnassigned"}) {
         check(a.text(k)==label(field(a,k).toLongLong()) && !a.item(k)->property("truncated").toBool(),

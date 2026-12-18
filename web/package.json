@@ -1,10 +1,11 @@
 {
   "name": "padesk-web",
-  "version": "0.2.4",
+  "version": "0.2.8",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "scripts": {
+    "build:account": "node ../account/build-web.mjs",
     "build": "tsc --noEmit && vite build && node scripts/sw.mjs",
     "build:public": "tsc --noEmit && vite build --mode public-release && node scripts/sw.mjs --public",
     "build:lan": "tsc --noEmit && vite build --mode private-lan && node scripts/sw.mjs --lan",

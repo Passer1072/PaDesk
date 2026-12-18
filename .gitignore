@@ -40,3 +40,4 @@ web/dist/
 *.db-shm
 /ios/
 /Releases/
+/web/src/account-engine.wasm

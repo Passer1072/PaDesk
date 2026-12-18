@@ -6,7 +6,8 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 const hash=b=>createHash('sha256').update(b).digest('hex')
 assert.equal(process.env.PADESK_QA_MODE,'wired')
-await fixture(async({open,code,password,events,errors,tmp})=>{
+await fixture(async({open,code,password,events,errors,tmp,root})=>{
+  const offers=(await (await fetch(root+'/v1/health')).json()).transfer_offers===1
   const a=await open(),b=await open(390,844,true)
   const idle=process.env.PADESK_QA_IDLE==='1'
   if(idle)await a.evaluate(()=>{
@@ -54,7 +55,7 @@ await fixture(async({open,code,password,events,errors,tmp})=>{
   const payload=path.join(tmp,name)
   await fs.writeFile(payload,file,{flag:'wx'})
   await input.setFiles(payload)
-  await action(a,'确认发送').waitFor()
+  await a.locator('.draftItem').waitFor()
   const observe=p=>p.evaluate(()=>{
     if(!PerformanceObserver.supportedEntryTypes.includes('longtask'))return
     const after=window.qaStart=performance.now()
@@ -71,7 +72,7 @@ await fixture(async({open,code,password,events,errors,tmp})=>{
   const delays=p=>p.evaluate(()=>[window.stalls?.length??-1,Math.max(0,...(window.stalls||[])),window.longFrames?.slice(0,3)])
   await observe(a)
   const start=performance.now()
-  await action(a,'确认发送').click()
+  await action(a,'发送').click()
   const wait=async(p,selector)=>{
     try{
       const element=selector.or(p.locator('dialog[open] .errorText')).first()
@@ -83,6 +84,13 @@ await fixture(async({open,code,password,events,errors,tmp})=>{
     }
   }
   await wait(a,a.locator('.history [data-mid] [data-file]').filter({hasText:name}))
+  if(offers){
+    const sender=a.locator('.history .bubble.hasFile').filter({hasText:name})
+    await action(sender,'立即发送').click()
+    await wait(a,sender.filter({hasText:'已归档'}))
+    await wait(b,action(b,'下载'))
+    assert(!events.some(([,url])=>url.endsWith('/offer/accept')))
+  }
   const up=performance.now()-start,upStalls=await delays(a)
   if(process.env.PADESK_QA_PROFILE==='1')console.log('trace',await a.evaluate(()=>performance.getEntriesByType('mark')
     .filter(e=>e.name.startsWith('p:')).map((e,i,x)=>[e.name.split(':').at(-1),Math.round(e.startTime-window.qaStart),Math.round((x[i+1]?.startTime??e.startTime)-e.startTime)]).filter(v=>v[2]>=30).slice(0,28)))

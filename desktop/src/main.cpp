@@ -16,7 +16,7 @@
 #include <cstring>
 
 #ifndef PADESK_VERSION
-#define PADESK_VERSION "0.2.4"
+#define PADESK_VERSION "0.2.8"
 #endif
 
 int main(int argc, char **argv) {

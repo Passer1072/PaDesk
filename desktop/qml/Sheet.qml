@@ -20,6 +20,7 @@ Popup {
     readonly property var windowHost: ApplicationWindow.window
     readonly property real zoom: windowHost?.zoomFactor || 1
     property alias bodyColumn: contents
+    property alias headingTools: extraTools.data
     property alias scroll: scroller
     parent: Overlay.overlay
     transformOrigin: Popup.TopLeft
@@ -58,7 +59,7 @@ Popup {
             Column {
                 id: heading
                 x: sheet.inset
-                width: parent.width - 2 * sheet.inset - 37
+                width: parent.width - 2 * sheet.inset - 37 - extraTools.width
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 4
                 Row {
@@ -87,7 +88,14 @@ Popup {
                     wrapMode: Text.Wrap
                 }
             }
+            Row {
+                id: extraTools
+                anchors.right: closeControl.left
+                anchors.rightMargin: 6
+                anchors.verticalCenter: parent.verticalCenter
+            }
             ActionButton {
+                id: closeControl
                 glyph: "x"
                 hint: "关闭"
                 objectName: "closeSheet"
@@ -108,6 +116,7 @@ Popup {
             contentHeight: contents.implicitHeight + sheet.startGap
             boundsBehavior: Flickable.StopAtBounds
             flickableDirection: Flickable.VerticalFlick
+            onHeightChanged: if (sheet.visible) sheet.recheckFocus.restart()
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
             Column {
                 id: contents
@@ -118,6 +127,13 @@ Popup {
             }
         }
       }
+    }
+    property Timer recheckFocus: Timer {
+        interval: 0
+        onTriggered: {
+            const item = sheet.windowHost?.activeFocusItem
+            if (sheet.visible && item?.visible && item.activeFocus) sheet.reveal(item)
+        }
     }
     function reveal(item) {
         if (!item || !visible) return
@@ -147,7 +163,10 @@ Popup {
             if (typeof sheet.windowHost?.dismissTransient === "function") sheet.windowHost.dismissTransient()
         }
     }
-    onOpened: scroller.contentY = 0
+    onOpened: {
+        scroller.contentY = 0
+        recheckFocus.restart()
+    }
 }
 
 

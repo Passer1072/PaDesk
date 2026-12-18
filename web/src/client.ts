@@ -3,3 +3,4 @@
 export {fingerprint} from './keys'
 export {Model} from './model'
 export {Workspace} from './workspace'
+export {lost} from './account-ui'

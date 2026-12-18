@@ -7,7 +7,7 @@ cd "$work"
 export PATH="$work/tools/bin:$work/tools:$PATH"
 arch="$work/sysroot/usr/lib/x86_64-linux-gnu"
 build=public-native
-dest="$repo/build/public-linux"
+dest="${PADESK_PUBLISH_DIR:-$repo/build/public-linux}"
 cache="$build/CMakeCache.txt"
 [[ -f "$cache" && ! -L "$build" && ! -L "$dest" ]] || { echo "Run tools/build-linux.sh first" >&2; exit 1; }
 grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/desktop" "$cache" || { echo "Unexpected build tree" >&2; exit 1; }
@@ -16,6 +16,12 @@ for key in PUBLIC_URL LAN_URL WIFI_URL KNOWN_HOSTS_FILE LAB_LOCAL_IPV4 LAB_PEER_
 done
 grep -Fxq 'PADESK_LOCAL_BOOTSTRAP:BOOL=OFF' "$cache" || { echo "Private bootstrap enabled" >&2; exit 1; }
 grep -Fxq 'PADESK_RTC:BOOL=ON' "$cache" || { echo "Public build requires WebRTC" >&2; exit 1; }
+grep -Fxq 'PADESK_REQUIRE_ACCOUNT:BOOL=ON' "$cache" || { echo "Public build requires the account engine" >&2; exit 1; }
+[[ -s "$repo/desktop/licenses/account-rust.txt" ]] || { echo "Missing Rust component notices" >&2; exit 1; }
+if [[ -f "$build/.qt/rcc/qrc_ui.cpp" && -n "$(find "$repo/desktop/qml" -name '*.qml' -newer "$build/.qt/rcc/qrc_ui.cpp" -print -quit)" ]]; then
+  echo "Desktop UI changed after compilation. Rebuild before packaging." >&2
+  exit 1
+fi
 stamp="$(sed -n -E 's/^CMAKE_PROJECT_VERSION:STATIC=([0-9.]+)$/\1/p' "$build/CMakeCache.txt")"
 [[ "$stamp" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
 name="PaDesk-Linux-$stamp"
@@ -86,7 +92,11 @@ strip -s "$out/bin/PaDesk"
 cat > "$out/README.txt" <<'DOC'
 PaDesk Linux 公开版 · Ubuntu x86_64
 解压到独立目录，运行 ./PaDesk，输入自己信任的 PaCore HTTPS 地址。
-本版不预设任何服务器、内网证书或注册材料。文件通过 WebRTC 传输。
+本版不预设任何服务器、内网证书或注册材料。文件优先通过 WebRTC 传输。
+聊天附件先在本机暂存。按 Enter 或点发送后，新版核心先发邀请。点接收仅同意本次文件直连，双方可能看到彼此网络地址。
+对方离线、选择立即发送或直连失败时自动转云。容量足够时，直传成功也会留一份云端副本。超额仅直连。独立云盘上传在选择后开始。
+WebRTC 建链失败时，支持备用通道的核心可用 HTTPS 传输不超过 2 MB 的加密非视频文件。
+存储管理可分别查看和清理本机、云端聊天记录。导出加密备份不包含附件原件、待发文件和草稿。
 首次登录时请用已授权设备核对设备名与指纹。请勿将账号密码、私钥和剩余邀请码发给其他人。
 ./PaDesk --self-check 只做本机运行库自检，不会注册账号。
 运行需要 Ubuntu 图形会话、OpenSSL 3、PulseAudio 兼容库、Qt 支持的 X11 或 Wayland 环境。

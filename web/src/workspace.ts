@@ -7,12 +7,14 @@ import {
 import {type Device,humanSize} from './types'
 import {Model,brief,type Letter} from './model'
 import {jobText,pendingText,Panels} from './panels'
+import {canSendNow,ended,offerNotice,offerStatus} from './offers'
 import type {Job} from './files'
 import {appearance} from './preferences'
 import {RemoteViewer} from './viewer'
+import {Attachments,dropped,selections,type Selection} from './attachments'
 import {
   avatar,root,box,tag,span,logo,icon,btn,command,title,confirm,option,linkify,input,sheet,
-  identity,status,formatTime,close,toast,report,fileIcon
+  identity,status,formatTime,close,toast,report,fileIcon,help
 } from './ui'
 
 const matches=(s:string,term:string)=>s.toLocaleLowerCase().includes(term.trim().toLocaleLowerCase())
@@ -35,6 +37,7 @@ export class Workspace {
   private readonly composer=box('composer')
   private readonly tools=box('tools')
   private readonly send=btn('发送',Send,()=>this.sendText(),'primary send')
+  private readonly drafts=new Attachments(()=>this.autosize(),()=>this.text.focus({preventScroll:true}))
   private readonly lib=tag('aside','lib')
   private readonly quick=box('quick')
   private readonly transfer=btn('传输记录',ArrowLeftRight,()=>this.panels.transfers())
@@ -53,7 +56,8 @@ export class Workspace {
   private albumFilter='全部'
   private filePane=true
   private showSearch=false
-  private listSignature=''
+  private deviceNodes=new Map<string,{state:string;node:HTMLElement}>()
+  private readonly expandedFriends=new Set<string>()
   private pendingScroll=true
   private followBottom=true
   private resizeHistory?:ResizeObserver
@@ -69,6 +73,17 @@ export class Workspace {
     this.m.onThread=peer=>{if(peer===this.peer)this.renderMessages()}
     this.m.onError=e=>{if(!this.stopped)report(e)}
     this.m.files.onUpdate=j=>this.onJob(j)
+    this.m.files.onOffer=o=>{
+      if(!this.stopped&&this.history.querySelector('[data-file="'+o.id+'"]'))this.renderMessages()
+    }
+    this.m.files.visibleOffers=()=>{
+      if(this.stopped||!this.peer||!this.history.isConnected||!this.history.clientHeight)return []
+      const rect=this.history.getBoundingClientRect()
+      return [...this.history.querySelectorAll<HTMLElement>('[data-file]')].filter(node=>{
+        const r=node.getBoundingClientRect()
+        return r.height&&r.bottom>rect.top&&r.top<rect.bottom
+      }).map(node=>node.dataset.file!)
+    }
     this.m.files.onQuota=j=>{if(!this.stopped)this.panels.full(j)}
     this.peerSearch.oninput=()=>this.renderDevices()
     this.peerSearch.autocomplete='off'
@@ -107,12 +122,15 @@ export class Workspace {
     document.addEventListener('close',this.onVisible,true)
     window.addEventListener('dragover',this.guardDrop)
     window.addEventListener('drop',this.guardDrop)
+    window.addEventListener('paste',this.paste)
     if(window.visualViewport)window.visualViewport.addEventListener('resize',this.onKeyboard)
     this.onKeyboard()
     this.observe()
   }
   destroy(){
     this.stopped=true
+    this.drafts.destroy()
+    window.removeEventListener('paste',this.paste)
     this.observer?.disconnect()
     this.viewer.destroy()
     this.resizeHistory?.disconnect()
@@ -179,14 +197,18 @@ export class Workspace {
     this.room.querySelector('img')!.alt=''
     this.lib.hidden=true
   }
-  private isDuplicate(d:Device){
-    return this.m.ordered().some(p=>p.id!==d.id&&p.name===d.name)
+  private isDuplicate(d:Device,withinFriend=false){
+    for(const p of this.m.devices.values()){
+      if(p.id!==d.id&&p.name===d.name&&(!withinFriend||d.user_id===p.user_id))return true
+    }
+    return false
   }
-  private row(d:Device,compact=false){
+  private row(d:Device,kind:'device'|'quick'|'friend'='device'){
     const msg=this.m.previews.get(d.id)
     const conversation=this.m.conversations.find(c=>c.device_id===d.id)
     const selected=d.id===this.peer
-    const duplicate=this.isDuplicate(d)
+    const child=kind==='friend'
+    const duplicate=this.isDuplicate(d,child)
     const suffix=duplicate?'#'+d.id.slice(-6).toUpperCase():''
     const name=this.m.display(d)+(suffix?' '+suffix:'')
     const b=command(name,undefined,()=>{
@@ -195,47 +217,140 @@ export class Workspace {
       close()
       if(actual.status==='pending')this.panels.approve(actual)
       else this.select(actual)
-    },'peer'+(selected?' selected':'')+(compact?' compactPeer':''),false)
+    },'peer'+(selected?' selected':'')+(child?' friendDevice':kind==='quick'?' compactPeer':''),false)
     b.classList.remove('iconBtn')
     b.dataset.id=d.id
     b.title=d.name+' · '+identity(d)
-    b.append(avatar(d),box('peerCaption',box('peerName',span('cut',this.m.display(d)),suffix&&span('peerTag',suffix),conversation?.pinned&&icon(Pin)),
+    if(selected)b.setAttribute('aria-current','true')
+    b.append(avatar(d),box('peerCaption',box('peerName',span('cut',child?d.name:this.m.display(d)),suffix&&span('peerTag',suffix),conversation?.pinned&&icon(Pin)),
       span('preview cut',duplicate?'@'+d.username+' · '+status(d):d.status==='pending'?'待批准':brief(msg).slice(0,90)||status(d))))
     if(d.status==='pending')b.append(span('pendingLabel','待批准'))
     else if(conversation?.unread)b.append(span('unread',conversation.unread>99?'99+':String(conversation.unread)))
     return b
   }
+  private revealFriend(friend:string){
+    const group=this.peers.querySelector<HTMLElement>('[data-friend="'+friend+'"]')
+    if(!group||!this.peers.clientHeight)return
+    const target=group.offsetHeight<=this.peers.clientHeight?group:group.querySelector('.selected')??group.querySelector('.friend')
+    target?.scrollIntoView({block:'nearest',inline:'nearest'})
+  }
+  private friendGroup(friend:string,group:Device[],name:string,unread:number){
+    const first=group[0]
+    const open=this.expandedFriends.has(friend)
+    const current=group.some(p=>p.id===this.peer)
+    const manage=()=>{
+      const actual=this.m.devices.get(first.id)
+      if(actual?.user_id===friend)this.panels.friend(actual)
+    }
+    const b=command(name,undefined,()=>{
+      const target=this.m.friendTarget(friend,group)
+      if(!target)throw Error('暂无可用的好友设备')
+      this.select(target)
+    },'peer friend'+(current&&!open?' selected':''),false)
+    b.classList.remove('iconBtn')
+    b.oncontextmenu=e=>{e.preventDefault();manage()}
+    const portrait=box('avatar',icon(UserRound),span(group.some(p=>p.online)?'dot online':'dot',''))
+    if(unread>0){
+      if(unread>=10)portrait.classList.add('wideBadge')
+      const badge=span('unread',unread>99?'99+':String(unread))
+      badge.setAttribute('aria-hidden','true')
+      b.setAttribute('aria-description',unread+' 条未读消息')
+      portrait.append(badge)
+    }
+    b.title=name+(name!==first.username?' · @'+first.username:'')+(unread?' · '+unread+' 条未读消息':'')
+    b.append(portrait,box('peerCaption',span('peerName cut',name),span('preview cut',group.length+' 台设备')))
+    const toggle=btn((open?'收起':'展开')+name+'的设备',ChevronDown,()=>{
+      if(open)this.expandedFriends.delete(friend)
+      else this.expandedFriends.add(friend)
+      this.renderDevices()
+      this.revealFriend(friend)
+    },'friendToggle')
+    const children=box('friendDevices')
+    children.id='devices-'+friend
+    children.hidden=!open
+    children.setAttribute('role','group')
+    children.setAttribute('aria-label',name+'的设备')
+    for(const control of [b,toggle]){
+      control.setAttribute('aria-expanded',String(open))
+      control.setAttribute('aria-controls',children.id)
+    }
+    if(open){
+      const more=btn('管理好友 '+name,Ellipsis,manage,'friendManage')
+      more.append(span('','管理好友'))
+      children.append(...group.map(d=>this.row(d,'friend')),more)
+    }
+    const block=box('friendGroup'+(open?' expanded':''),box('friendHead',b,toggle),children)
+    block.dataset.friend=friend
+    return block
+  }
+  // Keep unaffected buttons mounted when a different device changes presence
+  // or unread count. This also preserves keyboard focus and pointer targets.
+  private syncRows(list:HTMLElement,rows:HTMLElement[]){
+    for(const [i,row] of rows.entries()){
+      const at=list.children.item(i)
+      if(at!==row)list.insertBefore(row,at)
+    }
+    while(list.childElementCount>rows.length)list.lastElementChild!.remove()
+  }
   private renderDevices(){
     if(this.stopped)return
+    this.drafts.check(this.m.devices)
     const devices=this.m.ordered()
-    if(this.peer&&!this.m.devices.has(this.peer))this.back()
+    if(this.peer&&!this.m.devices.has(this.peer)){this.back();return}
     const list=devices.filter(d=>matches(this.m.display(d)+' '+identity(d),this.peerSearch.value))
-    const signature=JSON.stringify([this.peer,...list.map(d=>[d.id,d.name,d.alias,d.status,d.online,this.m.previews.get(d.id)?.msg.id,
-      this.m.previews.get(d.id)?.msg.retracted,this.m.conversations.find(c=>c.device_id===d.id)?.pinned,this.m.conversations.find(c=>c.device_id===d.id)?.unread])])
-    if(this.listSignature===signature)return
-    this.listSignature=signature
+    const liveFriends=new Set(devices.filter(d=>d.user_id!==this.m.user.id).map(d=>d.user_id))
+    for(const friend of this.expandedFriends)if(!liveFriends.has(friend))this.expandedFriends.delete(friend)
+    const conversations=new Map(this.m.conversations.map(c=>[c.device_id,c]))
+    const names=new Map<string,number>()
+    // Derive the heading and badge from the whole account before filtering.
+    // Selecting a device or hiding a child should never rename a friend or lose unread messages.
+    const headers=new Map<string,{name:string;unread:number}>()
+    for(const d of devices){
+      names.set(d.name,(names.get(d.name)??0)+1)
+      if(d.user_id===this.m.user.id||d.status!=='active')continue
+      const header=headers.get(d.user_id)??{name:d.username,unread:0}
+      if(d.alias)header.name=d.alias
+      header.unread+=conversations.get(d.id)?.unread??0
+      headers.set(d.user_id,header)
+    }
+    const snapshot=(d:Device)=>{
+      const msg=this.m.previews.get(d.id)?.msg,c=conversations.get(d.id)
+      return [d.id,d.user_id,d.public_key,d.name,d.alias,d.username,d.platform,d.status,d.online,d.id===this.peer,
+        names.get(d.name),msg?.id,msg?.retracted,c?.pinned,c?.unread]
+    }
+    const next=new Map<string,{state:string;node:HTMLElement}>()
+    const render=(key:string,props:unknown,draw:()=>HTMLElement)=>{
+      const state=JSON.stringify(props)
+      const prev=this.deviceNodes.get(key)
+      const row=prev?.state===state?prev:{state,node:draw()}
+      next.set(key,row)
+      return row.node
+    }
     const own=list.filter(d=>d.user_id===this.m.user.id)
     const friends=new Map<string,Device[]>()
     for(const d of list)if(d.user_id!==this.m.user.id){
       if(!friends.has(d.user_id))friends.set(d.user_id,[])
       friends.get(d.user_id)!.push(d)
     }
-    this.peers.replaceChildren(...own.map(d=>this.row(d)))
-    if(friends.size)this.peers.append(box('friendsDivider','好友'))
-    for(const group of friends.values()){
-      const name=group[0].alias||group[0].username
-      const b=command(name,undefined,()=>this.panels.friend(group[0]),'peer friend',false)
-      b.classList.remove('iconBtn')
-      b.append(box('avatar',icon(UserRound),span(group.some(p=>p.online)?'dot online':'dot','')),
-        box('peerCaption',span('peerName cut',name),span('preview cut',group.length+' 台设备')))
-      const unread=this.m.conversations.filter(c=>group.some(p=>p.id===c.device_id)).reduce((n,c)=>n+c.unread,0)
-      if(unread)b.append(span('unread',String(unread)))
-      if(group.some(p=>p.id===this.peer))b.classList.add('selected')
-      this.peers.append(b)
+    const focused=document.activeElement
+    const friend=focused?.closest<HTMLElement>('.friendGroup')?.dataset.friend
+    const control=focused?.matches('.friendToggle')?'.friendToggle':focused?.matches('.friendManage')?'.friendManage':'.friend'
+    const focusedId=focused instanceof HTMLElement&&this.peers.contains(focused)?focused.dataset.id:undefined
+    const scroll=this.peers.scrollTop
+    const rows:HTMLElement[]=own.map(d=>render(d.id,snapshot(d),()=>this.row(d)))
+    if(friends.size)rows.push(render('divider',null,()=>box('friendsDivider','好友')))
+    for(const [id,group] of friends){
+      const {name,unread}=headers.get(id)??{name:group[0].username,unread:0}
+      rows.push(render('friend:'+id,[this.expandedFriends.has(id),name,unread,...group.map(snapshot)],()=>this.friendGroup(id,group,name,unread)))
     }
-    this.quick.replaceChildren(...devices.filter(d=>d.status==='active').map(d=>this.row(d,true)))
-    if(!list.length)this.peers.append(box('noPeers',icon(devices.length?Search:ShieldCheck),
-      span('',devices.length?'没有匹配设备':'暂无其他设备'),btn('添加设备',UserRoundPlus,()=>this.panels.invite())))
+    if(!list.length)rows.push(render('empty',!!devices.length,()=>box('noPeers',icon(devices.length?Search:ShieldCheck),
+      span('',devices.length?'没有匹配设备':'暂无其他设备'),btn('添加设备',UserRoundPlus,()=>this.panels.invite()))))
+    this.syncRows(this.peers,rows)
+    this.syncRows(this.quick,devices.filter(d=>d.status==='active').map(d=>render('quick:'+d.id,snapshot(d),()=>this.row(d,'quick'))))
+    this.deviceNodes=next
+    this.peers.scrollTop=scroll
+    const restore=focusedId?'[data-id="'+focusedId+'"]':friend?'[data-friend="'+friend+'"] '+control:null
+    if(restore&&focused!==document.activeElement)this.peers.querySelector<HTMLElement>(restore)?.focus({preventScroll:true})
   }
   private allDevices(){
     const {content}=sheet('全部设备')
@@ -247,9 +362,11 @@ export class Workspace {
   }
   private back(){
     if(!this.peer)return
+    const friend=this.m.devices.get(this.peer)?.user_id
     this.remember()
     this.scrolls.set(this.peer,this.history.scrollTop)
     this.peer=this.m.activePeer='';this.reply=undefined
+    this.drafts.select()
     this.app.classList.remove('inRoom')
     this.viewer.collapse()
     this.observer?.disconnect()
@@ -257,10 +374,21 @@ export class Workspace {
     this.history.replaceChildren()
     this.header.replaceChildren()
     this.emptyRoom();this.renderDevices()
+    if(friend&&friend!==this.m.user.id)this.revealFriend(friend)
   }
   private select(d:Device){
-    if(this.stopped||d.status!=='active'||!this.m.devices.has(d.id))return
-    if(d.id===this.peer)return
+    const active=this.m.devices.get(d.id)
+    if(this.stopped||active?.status!=='active'||active.user_id!==d.user_id||active.public_key!==d.public_key)return
+    d=active
+    const friend=d.user_id!==this.m.user.id
+    if(friend){
+      this.expandedFriends.add(d.user_id)
+      this.m.rememberFriend(d)
+    }
+    if(d.id===this.peer){
+      if(friend){this.renderDevices();this.revealFriend(d.user_id)}
+      return
+    }
     if(this.peer){this.remember();this.scrolls.set(this.peer,this.history.scrollTop);this.viewer.collapse()}
     this.peer=this.m.activePeer=d.id
     this.pendingScroll=true
@@ -269,14 +397,15 @@ export class Workspace {
     this.showSearch=false;this.sheetSearch.hidden=true
     const draft=this.m.drafts.get(d.id)
     this.text.value=draft?.text??''
-    this.text.placeholder='发送消息给'+this.m.display(d)+'…'
     this.reply=undefined
     this.renderReply()
     this.albumFilter='全部'
     this.app.classList.add('inRoom')
     this.room.replaceChildren(this.header,this.sheetSearch,this.history,this.quick,this.composer)
+    this.drafts.select(d)
     this.autosize()
     this.renderDevices();this.renderHeader();this.renderMessages(true)
+    if(friend)this.revealFriend(d.user_id)
     void this.m.history(d.id).then(()=>{
       if(this.peer===d.id&&draft?.reply&&!this.reply){
         this.reply=this.m.threads.get(d.id)?.find(l=>l.msg.id===draft.reply)
@@ -288,6 +417,7 @@ export class Workspace {
   private renderHeader(){
     const d=this.m.devices.get(this.peer)
     if(!d)return
+    this.text.placeholder='发送消息给'+this.m.display(d)+'…'
     const session=this.app.querySelector(':scope > .minimized')
     if(session)this.tools.append(session)
     const fileBtn=btn('会话文件',PanelRight,()=>this.toggleFiles(),this.filePane&&innerWidth>=1060?'selected':'')
@@ -328,7 +458,12 @@ export class Workspace {
       const kind=d.kind==='image'?'图片':d.kind==='video'?'视频':'其他'
       if(this.albumFilter!=='全部'&&this.albumFilter!==kind)continue
       const b=command(a.name,undefined,()=>this.receive(l),'albumItem',false)
-      b.classList.remove('iconBtn');b.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',span('cut',a.name),span('muted cut',humanSize(a.size))))
+      const o=this.m.files.offers.state(a.id)
+      b.classList.remove('iconBtn');b.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',span('cut',a.name),
+        span('muted cut',humanSize(a.size)+(o?' · '+offerStatus(o,l.mine):''))))
+      if(o&&o.to===this.m.self.id&&o.stage==='waiting'){
+        b.title='接收 '+a.name+' · '+offerNotice;b.setAttribute('aria-description',b.title)
+      }
       items.append(b)
     }
     if(!items.childElementCount)items.append(box('empty','暂无文件'))
@@ -428,11 +563,11 @@ export class Workspace {
     })
   }
   private renderLetter(l:Letter){
-    const m=l.msg,d=l.data,mine=m.from===this.m.self.id
+    const {msg:m,data:d,mine}=l
     const row=box('letter'+(mine?' mine':''))
     row.dataset.mid=m.id
     if(!d){
-      row.append(box('notice',m.retracted?'消息已撤回':'消息校验失败',btn('消息选项',Ellipsis,()=>this.actions(l))))
+      row.append(box('notice',m.retracted?'消息已撤回':l.unavailable?'本机暂无此条记录':'消息校验失败',btn('消息选项',Ellipsis,()=>this.actions(l))))
       return row
     }
     const bubble=box('bubble')
@@ -442,12 +577,38 @@ export class Workspace {
     }
     if(d.attachment){
       const a=d.attachment, j=this.m.files.jobs.get(a.id)
+      const o=this.m.files.offers.state(a.id)
       const get=command(a.name,undefined,()=>this.receive(l),'fileCard',false)
       get.classList.remove('iconBtn');get.dataset.file=a.id
-      get.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',tag('strong','cut',a.name),
-        span('muted cut',humanSize(a.size)+' · '+(j?jobText(j):'已归档'))),icon(j?.output?Eye:Download))
+      const status=j?jobText(j):o?offerStatus(o,mine):'已归档'
+      const suffix=d.kind!=='folder'&&a.name.match(/\.[a-z0-9]{1,8}$/i)?.[0]
+      const name=tag('strong','fileTitle',span('cut',suffix?a.name.slice(0,-suffix.length):a.name),suffix&&tag('bdi','',suffix))
+      get.append(box('art '+d.kind,icon(fileIcon(d.kind))),box('grow',name,
+        span(o?'muted offerStatus':'muted cut',humanSize(a.size)+' · '+status)),
+        j?.output?icon(Eye):o?'':icon(Download))
+      if(j?.task?.offer)get.querySelector<HTMLElement>('.muted')!.dataset.phase=j.phase+':'+!!j.running+':'+!!j.accepting
       bubble.classList.add('hasFile')
       bubble.append(get)
+      if(o&&!ended(o)&&!j?.output){
+        const actions=box('offerActions')
+        const me=this.m.self.id
+        const waiting=(o.stage==='waiting'||o.stage==='accepted')
+        if(o.from===me&&j?.confirmed&&!j.running&&canSendNow(o)&&j.phase!=='done'){
+          const send=command('立即发送',Cloud,()=>this.m.files.sendNow(j),'subtle')
+          send.title='现在上传云端，对方仍需点击下载'
+          actions.append(help('立即发送会将文件上传到云端。接收方仍需点击下载。','立即发送说明'),box('grow'),send)
+        }else if(o.to===me&&waiting&&!j?.running&&!j?.accepting){
+          get.setAttribute('aria-description','接收 · '+offerNotice)
+          get.title='接收 '+a.name+' · '+offerNotice
+          const accept=command(j?'重试接收':'接收',Download,()=>this.receive(l),'primary')
+          accept.setAttribute('aria-description',offerNotice)
+          actions.append(help(offerNotice,'接收说明'),box('grow'),
+            command('拒绝',undefined,()=>this.m.files.decline(d),'decline'),accept)
+        }else if(o.stage==='cloud'&&!j?.running){
+          actions.append(icon(Cloud),span('grow muted','云端副本'),command('下载',Download,()=>this.receive(l),'subtle'))
+        }
+        if(actions.childElementCount)bubble.append(actions)
+      }
     }
     if(d.text)bubble.append(linkify(d.text))
     const menu=btn('消息选项',Ellipsis,()=>this.actions(l))
@@ -456,7 +617,14 @@ export class Workspace {
       e.preventDefault();this.actions(l)
     }
     const info=box('meta',formatTime(m.created_at))
-    if(mine)info.append(span('receipt',m.read_at?'已读':d.attachment?'已发送':'已送达'),icon(m.read_at?CheckCheck:Check))
+    const invitation=d.attachment&&this.m.files.offers.state(d.attachment.id)
+    if(this.m.archive.supported){
+      const sync=m.archived?(invitation?'记录已同步':'云端已同步'):m.available===false?'仅本机':'待同步'
+      const state=span('syncState',sync)
+      state.title=m.archived?'云端保存了加密聊天记录':m.available===false?'云端已释放此条记录':'等待同步聊天记录'
+      info.append(state)
+    }
+    if(mine)info.append(span('receipt',m.read_at?'已读':invitation?'邀请已发':d.attachment||this.m.archive.supported?'已发送':'已送达'),icon(m.read_at?CheckCheck:Check))
     info.append(menu)
     row.append(bubble,info)
     return row
@@ -465,16 +633,24 @@ export class Workspace {
     const {content}=sheet('消息')
     const source=this.m.devices.get(this.peer)
     if(!source)return
+    if(l.unavailable)content.append(option('从本人设备补齐',RefreshCw,()=>{
+      close()
+      this.m.siblings.need(l,true)
+      toast('尝试连接已批准且在线的本人设备')
+    }))
     if(l.data){
       content.append(box('sample',brief(l).slice(0,150)))
       if(l.data.text)content.append(option('复制',Copy,async()=>{await navigator.clipboard.writeText(l.data!.text);close();toast('已复制')}))
-      if(l.data.attachment)content.append(option('接收原件',Download,()=>{close();this.receive(l)}))
+      const o=l.data.attachment&&this.m.files.offers.state(l.data.attachment.id)
+      if(l.data.attachment&&(!o||!ended(o)))content.append(option(o?.stage==='cloud'?'下载原件':'接收原件',Download,()=>{close();this.receive(l)}))
       content.append(option('引用',Reply,()=>{close();if(this.showSearch)this.toggleSearch(false);this.setReply(l);this.text.focus()}),
         option('转发',Forward,()=>{
           const {content}=sheet('转发给')
           for(const d of this.m.ordered().filter(x=>x.status==='active')){
             content.append(option(this.m.display(d)+' · '+identity(d),Forward,()=>confirm('确认转发',
-              box('',tag('strong','block',this.m.display(d)+' · '+identity(d)),box('sample',brief(l).slice(0,150))),'转发',async()=>{
+              box('',tag('strong','block',this.m.display(d)+' · '+identity(d)),
+                l.data?.attachment&&this.m.files.offers.enabled?help(offerNotice,'转发说明'):undefined,
+                box('sample',brief(l).slice(0,150))),'转发',async()=>{
                 this.ensure(d)
                 const current=this.m.threads.get(source.id)?.find(msg=>msg.msg.id===l.msg.id)
                 if(!current?.data)throw Error('原消息已撤回')
@@ -497,6 +673,13 @@ export class Workspace {
     const id=l.data.attachment.id
     const prev=this.m.files.jobs.get(id)
     if(prev?.output){this.panels.preview(prev);return}
+    const o=this.m.files.offers.state(id)
+    if(o&&ended(o)){toast(offerStatus(o,l.mine));return}
+    if(o&&o.stage!=='cloud'&&o.to!==this.m.self.id){
+      if(prev?.mode==='up')this.panels.transfers()
+      else toast('请在原设备处理邀请，或等待云端副本')
+      return
+    }
     if(prev?.running){this.panels.transfers();return}
     void this.m.files.receive(d,l.data)
     this.panels.transfers(0,id)
@@ -507,7 +690,7 @@ export class Workspace {
     const jobs=[...this.m.files.jobs.values()].filter(j=>
       j.peer===peer&&j.mode==='up'&&j.phase!=='done'&&!j.confirmed)
     if(!jobs.length)return jobs
-    const seen=new Set((this.m.threads.get(peer)??[]).filter(l=>l.msg.from===this.m.self.id).map(l=>l.msg.transfer_id))
+    const seen=new Set((this.m.threads.get(peer)??[]).filter(l=>l.mine).map(l=>l.msg.transfer_id))
     return jobs.filter(j=>!seen.has(j.id))
   }
   private updatePendingButton(jobs:Job[]){
@@ -578,7 +761,16 @@ export class Workspace {
     this.transfer.classList.toggle('hasJobs',!!active.length)
     if(j.peer===this.peer){
       const card=this.history.querySelector<HTMLElement>('[data-file="'+j.id+'"] .muted')
-      if(card)card.textContent=humanSize(j.size)+' · '+jobText(j)
+      if(card){
+        card.textContent=humanSize(j.size)+' · '+jobText(j)
+        if(j.task?.offer){
+          const key=j.phase+':'+!!j.running+':'+!!j.accepting
+          if(card.dataset.phase!==key){
+            card.dataset.phase=key
+            this.renderMessages()
+          }
+        }
+      }
       if(j.mode==='up'){
         const row=this.history.querySelector<HTMLElement>('[data-pending-file="'+j.id+'"]')
         const pending=this.m.files.jobs.get(j.id)===j&&!j.confirmed&&j.phase!=='done'
@@ -611,7 +803,7 @@ export class Workspace {
     this.text.style.height='auto'
     const content=this.text.scrollHeight+this.text.offsetHeight-this.text.clientHeight
     this.text.style.height=(this.text.value?Math.min(135,Math.max(43,content)):43)+'px'
-    this.send.disabled=!this.text.value.trim()
+    this.send.disabled=!this.text.value.trim()&&!this.drafts.count
   }
   private ensure(d:Device){
     const latest=this.m.devices.get(d.id)
@@ -620,10 +812,21 @@ export class Workspace {
   private async sendText(){
     const d=this.m.devices.get(this.peer)
     const text=this.text.value
-    if(!d||!text.trim())return
+    if(!d||!text.trim()&&!this.drafts.count)return
     this.ensure(d)
-    if(this.reply&&!this.reply.data)throw Error('原消息已撤回，请取消引用后重试')
+    if(text.trim()&&this.reply&&!this.reply.data)throw Error('原消息已撤回，请取消引用后重试')
     const reply=this.reply
+    // Dispatch the immutable selection at this explicit action only. A later
+    // room switch or a reply to a text POST must never enqueue another file.
+    if(this.drafts.count){
+      if(this.showSearch)this.toggleSearch(false)
+      this.drafts.send(d,({files,folder})=>{void this.m.files.upload(d,files,folder)})
+      this.bottom()
+      if(!text.trim()){
+        this.text.value='';this.setReply();this.autosize()
+        return
+      }
+    }
     this.send.disabled=true
     try{
       await this.m.send(d,text,reply,()=>{
@@ -634,36 +837,52 @@ export class Workspace {
     }finally{this.autosize()}
   }
   private buildComposer(){
+    if(this.m.files.offers.enabled){
+      const hint=help(offerNotice,'文件发送说明')
+      this.drafts.view.append(hint)
+      this.send.setAttribute('aria-description',offerNotice)
+    }
     this.tools.append(btn('添加文件',Paperclip,()=>this.pick()),btn('原图或视频',ImageIcon,()=>this.pick('gallery')),
       btn('文件夹',Folder,()=>this.pick('folder')),this.recorderButton,box('grow'),this.pendingButton,this.toBottom,
       btn('传输记录',ArrowLeftRight,()=>this.panels.transfers(),'back'))
     this.text.autocomplete='off';this.text.maxLength=32000;this.text.rows=1
+    this.text.enterKeyHint='send'
     this.text.setAttribute('aria-label','消息')
     this.text.oninput=()=>{this.autosize();this.remember()}
     this.text.onkeydown=e=>{
-      if(e.key==='Enter'&&!e.isComposing&&!e.shiftKey&&(!narrow()||e.ctrlKey||e.metaKey)){
+      if(e.key==='Enter'&&!e.isComposing&&e.keyCode!==229&&!e.shiftKey&&!e.altKey){
         e.preventDefault()
         if(!this.send.disabled)this.send.click()
       }
     }
-    this.text.onpaste=e=>{
-      const files=Array.from(e.clipboardData?.files??[])
-      if(files.length){e.preventDefault();this.confirmFiles(this.m.devices.get(this.peer),files,false)}
-    }
     this.room.addEventListener('dragover',e=>{
-      if(e.dataTransfer?.types.includes('Files')&&this.peer){
+      if(e.dataTransfer?.types.includes('Files')&&this.peer&&!this.viewer.expanded){
         e.preventDefault();this.room.classList.add('dropping')
       }
     })
     this.room.addEventListener('dragleave',e=>{if(!(e.relatedTarget instanceof Node)||!this.room.contains(e.relatedTarget))this.room.classList.remove('dropping')})
     this.room.addEventListener('drop',e=>{
       e.preventDefault();this.room.classList.remove('dropping')
-      if(Array.from(e.dataTransfer?.items??[]).some(item=>item.webkitGetAsEntry?.()?.isDirectory)){
-        toast('请点文件夹按钮选择完整目录',true);return
-      }
-      this.confirmFiles(this.m.devices.get(this.peer),Array.from(e.dataTransfer?.files??[]),false)
+      const d=this.m.devices.get(this.peer)
+      if(!d||!e.dataTransfer||this.viewer.expanded||document.querySelector('dialog[open]'))return
+      void dropped(e.dataTransfer).then(picks=>this.stage(d,picks)).catch(report)
     })
-    this.composer.append(this.quote,this.tools,box('writer',this.text,this.send))
+    this.composer.append(this.quote,this.tools,this.drafts.view,box('writer',this.text,this.send))
+  }
+  private paste=(e:ClipboardEvent)=>{
+    if(e.defaultPrevented||!this.peer||this.viewer.expanded||document.querySelector('dialog[open]'))return
+    if(e.target!==this.text&&e.target instanceof Element&&e.target.closest('input,textarea,[contenteditable]'))return
+    const data=e.clipboardData
+    if(!data||!data.files.length&&!Array.from(data.items??[]).some(item=>item.kind==='file'))return
+    const d=this.m.devices.get(this.peer)
+    if(!d)return
+    e.preventDefault()
+    void dropped(data).then(picks=>this.stage(d,picks)).catch(report)
+  }
+  private stage(d:Device,picks:Selection[]){
+    if(this.stopped||!picks.length)return
+    this.ensure(d)
+    this.drafts.add(d,picks)
   }
   private pick(mode='file'){
     const el=tag('input')
@@ -671,22 +890,20 @@ export class Workspace {
     if(mode==='gallery')el.accept='image/*,video/*'
     if(mode==='folder')el.setAttribute('webkitdirectory','')
     const d=this.m.devices.get(this.peer)
-    el.onchange=()=>this.confirmFiles(d,Array.from(el.files??[]),mode==='folder')
+    el.onchange=()=>{
+      if(d)try{this.stage(d,selections(Array.from(el.files??[]),mode==='folder'))}catch(e){report(e)}
+    }
     el.click()
   }
-  private confirmFiles(d:Device|undefined,files:File[],folder:boolean,voice=false){
-    if(!d||!files.length)return
-    if(this.peer!==d.id){toast('设备已切换，请重新选择文件',true);return}
-    const size=files.reduce((n,f)=>n+f.size,0)
-    const names=box('sample',...files.slice(0,4).map(f=>span('cut',f.name)))
-    confirm(voice?'发送语音':folder?'发送文件夹':'发送文件',
-      box('confirmFiles',tag('strong','block',this.m.display(d)+' · '+identity(d)),names,
-        span('muted',files.length+' 个文件 · '+humanSize(size))),'确认发送',()=>{
+  private confirmVoice(d:Device,file:File){
+    if(this.peer!==d.id){toast('设备已切换，本次录音未发送',true);return}
+    confirm('发送语音',box('confirmFiles',tag('strong','block',this.m.display(d)+' · '+identity(d)),
+        span('muted',file.name+' · '+humanSize(file.size)),
+        this.m.files.offers.enabled&&help(offerNotice,'发送语音说明')),'确认发送',()=>{
       this.ensure(d)
       if(this.peer!==d.id)throw Error('目标设备已改变，本次未发送')
       if(this.showSearch)this.toggleSearch(false)
-      if(folder)void this.m.files.upload(d,files,true)
-      else for(const file of files)void this.m.files.upload(d,[file],false,voice)
+      void this.m.files.upload(d,[file],false,true)
       queueMicrotask(()=>{if(this.peer===d.id)this.bottom()})
     })
   }
@@ -722,7 +939,7 @@ export class Workspace {
         if(!accept||!pieces.length||this.stopped)return
         const ext=rec.mimeType.includes('mp4')?'m4a':rec.mimeType.includes('ogg')?'ogg':'webm'
         const message=new File(pieces,'语音-'+Date.now()+'.'+ext,{type:rec.mimeType})
-        this.confirmFiles(d,[message],false,true)
+        this.confirmVoice(d,message)
       }
       content.append(timer,box('actions',command('取消',X,()=>dialog.close(),'subtle'),command('完成录音',Square,()=>{accept=true;dialog.close()},'primary')))
       rec.start(1000)

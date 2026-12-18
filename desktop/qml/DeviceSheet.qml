@@ -4,6 +4,7 @@ import "theme"
 Sheet {
     id: detail
     objectName: "deviceSheet"
+    property SecuritySheet security: SecuritySheet {}
     required property var host
     property string target: ""
     readonly property bool local: !!target && target === desk.deviceId
@@ -48,7 +49,9 @@ Sheet {
         }
         Ink {
             visible: detail.pending
-            text: "请与新设备屏幕上的指纹逐字核对。批准后，它将可以访问当前账号。"
+            text: "请与新设备屏幕上的指纹逐字核对。" + (desk.accountFriends
+                  ? "批准后，它将可以访问当前账号、查看好友并与好友聊天。"
+                  : "批准后，它将可以访问当前账号。")
             color: Theme.warning
             wrapMode: Text.Wrap
             width: parent.width
@@ -99,8 +102,8 @@ Sheet {
         spacing: 6
         Ink {
             width: parent.width
-            text: detail.peer.directAllowed ? "文件直连 · 双方已允许" :
-                  detail.peer.directRequested ? "文件直连 · 等待对方同意" : "文件直连 · 未允许"
+            text: "本机与此设备直连 · " + (detail.peer.directAllowed ? "双方已允许" :
+                  detail.peer.directRequested ? "等待对方同意" : "未允许")
             color: Theme.muted
             font.pixelSize: 13
             wrapMode: Text.Wrap
@@ -137,18 +140,59 @@ Sheet {
         onClicked: { desk.pinDevice(detail.target, !detail.peer.pinned); detail.close() }
     }
     OptionRow {
+        visible: detail.contact && !!detail.peer.ownerId
+        width: parent.width
+        objectName: "manageFriend"
+        text: "管理好友"; glyph: "person"; navigate: true
+        onClicked: {
+            const d = detail.peer
+            if (!d.id || !d.ownerId || d.mine) return
+            detail.close()
+            detail.host.friendInfo({ownerId: d.ownerId, ids: [d.id]})
+        }
+    }
+    OptionRow {
+        visible: detail.local && desk.canRecover
+        width: parent.width
+        objectName: "accountSecurity"
+        text: "账号安全"; glyph: "shield"; navigate: true
+        onClicked: detail.security.open()
+    }
+    OptionRow {
+        visible: desk.historySync && !detail.local && !detail.pending && !!detail.peer.mine
+        width: parent.width
+        objectName: "logoutDevice"
+        text: "让设备下线"; glyph: "lock"
+        onClicked: {
+            const d = detail.peer
+            detail.host.confirm("让设备下线？", d.name + "\n退出此设备的所有会话，保留授权和聊天记录。下次可凭密码登录。",
+                "下线", () => {
+                    if (detail.target !== d.id || detail.peer.fingerprint !== d.fingerprint) return
+                    detail.close()
+                    desk.logoutDevice(d.id)
+                })
+        }
+    }
+    OptionRow {
         visible: !detail.local
         width: parent.width
         objectName: "removeDevice"
         destructive: true
-        text: detail.pending ? "拒绝此设备" : detail.peer.mine ? "撤销设备授权" : "解除当前设备绑定"
+        text: detail.pending ? "拒绝此设备" : detail.peer.mine ? "删除设备授权" : "解除此设备绑定"
         glyph: "x"
         onClicked: {
             const d = detail.peer
             const owned = detail.pending || d.mine
-            detail.host.confirm(text + "？", d.name + "\n" +
-                                (owned ? "此设备将无法以当前身份连接服务器。" : "仅解除当前两台设备的会话，保留其他设备绑定和归档。"),
-                                "确认", () => {
+            const effect = owned ? (desk.historySync ? "退出所有会话并移除授权。再次登录需要批准，设备已有的本机记录不会被远程删除。" : "此设备将无法以当前身份连接服务器。")
+                : d.accountFriend ? "这台好友设备将与本账号的全部设备断开。其他好友设备和已归档文件保留。重新配对需要新的好友码。"
+                : "仅解除当前两台设备的会话，保留其他设备绑定和归档。"
+            const label = owned ? d.name : d.name + " · " + Theme.peerIdentity(d, Theme.peerTag(d, desk.devices))
+            detail.host.confirm(text + "？", label + "\n" + effect, owned ? "确认" : "确认解绑", () => {
+                                    if (!detail.peer.id || detail.target !== d.id ||
+                                            detail.peer.fingerprint !== d.fingerprint || detail.peer.accountFriend !== d.accountFriend) {
+                                        detail.host.alert("设备或授权状态已变化，请重新核对。")
+                                        return
+                                    }
                                     detail.close()
                                     if (owned) desk.revokeDevice(d.id)
                                     else desk.removeContact(d.id)

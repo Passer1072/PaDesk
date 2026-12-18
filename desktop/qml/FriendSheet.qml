@@ -17,7 +17,9 @@ Sheet {
     readonly property string name: first.alias || first.owner || "好友"
     title: name
     subtitle: (first.alias ? "@" + first.owner + " · " : "") + peers.length + " 台已绑定设备"
-    helpText: "选择具体设备进入会话。好友只能使用已绑定设备互发消息和文件。备注仅自己可见。"
+    helpText: first.accountFriend
+        ? "好友、备注、置顶和上次打开的好友设备随账号同步。备注仅自己可见。聊天记录和草稿按设备保留。文件直连需逐台授权。"
+        : "选择具体设备进入会话。好友只能使用已绑定设备互发消息和文件。备注仅自己可见。"
     function showFor(group, picker = null) {
         account = group.ownerId || ""
         fallbackDevice = group.ids[0]
@@ -106,7 +108,7 @@ Sheet {
             onClicked: {
                 const owner = friend.account
                 friend.host.confirm("删除好友 " + friend.name + "？",
-                    "将解除双方账号之间的全部设备绑定，并删除双方备注。已归档的文件会保留。",
+                    "将解除双方账号之间的全部设备绑定，并删除双方备注。已归档文件保留。重新添加需要新的好友码。",
                     "删除好友", () => {
                         if (owner && owner === friend.account) { friend.close(); desk.removeFriend(owner) }
                     }, true)

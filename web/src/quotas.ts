@@ -12,12 +12,12 @@ interface Pool {
 
 // Conversion is intentionally decimal and string-based. The final byte must
 // survive switching between units or reviewing a fractional default quota.
-function decimal(bytes:number,precision:number){
+export function decimal(bytes:number,precision:number){
   const s=String(bytes).padStart(precision+1,'0')
   const part=s.slice(-precision).replace(/0+$/,'')
   return s.slice(0,-precision)+(part?'.'+part:'')
 }
-function bytes(text:string,precision:number){
+export function bytes(text:string,precision:number){
   const value=text.trim()
   if(value.length>28||!/^\d+(?:\.\d+)?$/.test(value))return -1
   const [integer,part='']=value.split('.')

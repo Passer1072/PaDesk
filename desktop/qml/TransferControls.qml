@@ -6,7 +6,7 @@ Row {
     required property var host
     required property var task
     spacing: 2
-    readonly property bool active: !!task.id && Theme.running(task.state)
+    readonly property bool active: !!task.id && (Theme.running(task.state) || ["waiting","direct","cloudWait"].includes(task.state))
     readonly property bool canResume: !!task.id && (task.state === "paused" || task.state === "failed")
     ActionButton {
         visible: controls.active || controls.canResume

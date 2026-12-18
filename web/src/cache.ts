@@ -53,4 +53,22 @@ export class Cache {
     const prefix=this.key('piece',id)+':'
     await request('readwrite',s=>s.delete(IDBKeyRange.bound(prefix,prefix+'\uffff')))
   }
+  async storage(){
+    const db=await database,prefix=this.device+':'
+    return new Promise<{outbox:number;transfers:number}>((resolve,reject)=>{
+      const tx=db.transaction('archive','readonly')
+      const req=tx.objectStore('archive').openCursor(IDBKeyRange.bound(prefix,prefix+'\uffff'))
+      let outbox=0,transfers=0
+      req.onsuccess=()=>{
+        const c=req.result
+        if(!c)return
+        const kind=String(c.key).slice(prefix.length).split(':',1)[0]
+        if(kind==='jobs'||kind==='piece')transfers+=c.value.byteLength||0
+        if(kind==='draft'||kind==='out')outbox+=c.value.byteLength||0
+        c.continue()
+      }
+      tx.oncomplete=()=>resolve({outbox,transfers})
+      tx.onabort=()=>reject(tx.error||Error('传输缓存暂时不可用'))
+    })
+  }
 }

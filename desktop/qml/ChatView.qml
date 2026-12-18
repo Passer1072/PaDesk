@@ -20,10 +20,19 @@ Rectangle {
     property string anchorId: ""
     property real anchorOffset: 0
     property bool restoring: false
+    property bool changingDraft: false
+    function saveDraft() {
+        if (!changingDraft && loaded && loaded === peerId && typeof desk.saveDraft === "function")
+            desk.saveDraft(loaded,editor.text,quoted?.id || "")
+    }
+    onQuotedChanged: saveDraft()
     property bool pagePending: false
     property string lastSentViewport: ""
     property bool userScrolling: false
     readonly property bool haveOlder: desk.hasMoreMessages && !desk.loadingOlderMessages && !pagePending
+    readonly property var attachments: desk.attachmentDrafts || []
+    readonly property bool canSend: loaded === peerId && !!host.activePeer && !desk.recording &&
+                                    !desk.stagingAttachments && (!!editor.text.trim() || attachments.length > 0)
     color: Theme.album ? Theme.panel : Theme.bg
     clip: true
 
@@ -36,14 +45,16 @@ Rectangle {
         remember()
         if (desk.recording) desk.stopRecording(false)
         if (searching) closeSearch()
+        changingDraft = true
         loaded = peerId
         pagePending = false
         userScrolling = false
         lastSentViewport = ""
-        const local = saved[loaded] || ({})
+        const local = saved[loaded] || (loaded && typeof desk.localDraft === "function" ? desk.localDraft(loaded) : ({}))
         quoted = local.quoted || null
         editor.text = local.text || ""
         editor.cursorPosition = editor.length
+        changingDraft = false
         expanded = false
         followTail = local.follow !== false
         anchorId = local.anchor || ""
@@ -160,9 +171,10 @@ Rectangle {
         editor.forceActiveFocus()
     }
     function send() {
-        if (!host.activePeer || loaded !== peerId || !editor.text.trim() || desk.recording || editor.inputMethodComposing) return
+        if (!canSend || editor.inputMethodComposing) return
         if (searching) closeSearch()
-        const accepted = quoted ? desk.reply(quoted.id, editor.text) : desk.sendText(editor.text)
+        const accepted = attachments.length ? desk.submitDraft(loaded,editor.text,quoted?.id || "")
+                       : quoted ? desk.reply(quoted.id, editor.text) : desk.sendText(editor.text)
         if (accepted === false) {
             remember()
             editor.forceActiveFocus()
@@ -174,15 +186,6 @@ Rectangle {
         editor.forceActiveFocus()
         remember()
         latest()
-    }
-    function pasteImage() {
-        const target = peerId
-        if (!host.activePeer || !desk.prepareClipboardImage()) return
-        host.confirm("将剪贴板图片发送到 " + host.current.name + "？",
-                     (peerIdentity ? peerIdentity + "\n" : "") + "图片会作为附件保存在这台设备的会话里。", "发送图片", () => {
-            if (host.stillSelected(target)) desk.sendClipboardImage()
-            else desk.discardClipboardImage()
-        }, false, () => desk.discardClipboardImage())
     }
     function startAudio() {
         if (!host.activePeer || !desk.audioAvailable || desk.recording) return
@@ -207,6 +210,13 @@ Rectangle {
             restoreTimer.restart()
         }
         function onStatusChanged() { if (desk.online) readDelay.restart() }
+        function onAttachmentDraftsChanged() {
+            if (!chat.visible || chat.loaded !== chat.peerId || !desk.attachmentDrafts?.length) return
+            Qt.callLater(() => {
+                drafts.positionViewAtEnd()
+                if (chat.visible && !desk.recording && !chat.searching) editor.forceActiveFocus()
+            })
+        }
         function onPaginationChanged() { Qt.callLater(chat.finishPage) }
         function onLoadingOlderMessagesChanged() { Qt.callLater(chat.finishPage) }
         ignoreUnknownSignals: true
@@ -321,7 +331,7 @@ Rectangle {
                 HelpButton {
                     objectName: "composeHelp"
                     subject: "发送消息"
-                    explanation: chat.searching ? "" : "拖入文件或文件夹，或粘贴剪贴板图片。Enter 发送，Shift + Enter 换行。"
+                    explanation: chat.searching ? "" : "选择、拖入或粘贴附件后会先放在当前会话的草稿。Enter 发送，Shift + Enter 换行。"
                 }
             }
         }
@@ -340,7 +350,7 @@ Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom; anchors.bottomMargin: chat.tiny ? 5 : chat.compact ? 10 : 16
         width: Math.min(parent.width - (chat.compact ? 18 : 38), 920)
-        height: tools.height + quoteBar.height + writing.height + (chat.compact ? 10 : 14)
+        height: tools.height + quoteBar.height + drafts.height + writing.height + (chat.compact ? 10 : 14)
         color: Theme.pocket ? Theme.chip : Theme.panel
         radius: chat.compact && !chat.quoted ? 22 : Theme.radius + 2
         border.color: editor.activeFocus ? Qt.alpha(Theme.accent, 0.65) : Theme.line
@@ -371,11 +381,11 @@ Rectangle {
                 onClicked: desk.chooseFiles()
             }
             ActionButton {
-                objectName: "attachImage"; glyph: "image"; hint: "发送原图"
+                objectName: "attachImage"; glyph: "image"; hint: "添加原图"
                 onClicked: desk.chooseImages()
             }
             ActionButton {
-                objectName: "attachFolder"; glyph: "folder"; hint: "发送文件夹"
+                objectName: "attachFolder"; glyph: "folder"; hint: "添加文件夹"
                 onClicked: desk.chooseFolder()
             }
             ActionButton {
@@ -389,12 +399,89 @@ Rectangle {
                 iconSize: 16; onClicked: { chat.expanded = !chat.expanded; editor.forceActiveFocus() }
             }
         }
+        ListView {
+            id: drafts
+            objectName: "draftAttachments"
+            visible: !desk.recording && (count>0 || !!desk.stagingAttachments)
+            x: editorBox.inner
+            y: tools.y + tools.height
+            width: parent.width - 2*x
+            height: visible ? (chat.tiny ? 46 : 62) : 0
+            model: chat.attachments
+            orientation: ListView.Horizontal; spacing: 7
+            flickableDirection: Flickable.HorizontalFlick
+            snapMode: ListView.SnapToItem
+            readonly property int columns: Math.max(1,Math.floor((width+spacing)/((chat.compact ? 183 : 208)+spacing)))
+            readonly property real cell: Math.max(1,(width+spacing)/columns-spacing)
+            function alignCards(delta) {
+                if (!visible || !count) return
+                forceLayout()
+                const first = Math.round((contentX-originX)/(cell+spacing))
+                const next = Math.max(0,Math.min(count-columns,first+delta))
+                cancelFlick()
+                contentY = originY
+                positionViewAtIndex(next,ListView.Beginning)
+            }
+            Timer {
+                id: settleDrafts
+                interval: 0
+                onTriggered: drafts.alignCards(0)
+            }
+            onWidthChanged: settleDrafts.restart()
+            onCountChanged: settleDrafts.restart()
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+            WheelHandler {
+                target: null
+                onWheel: event => {
+                    if (drafts.count <= drafts.columns) return
+                    const dist = event.pixelDelta.x || event.pixelDelta.y || event.angleDelta.x || event.angleDelta.y
+                    drafts.alignCards(-Math.sign(dist)*Math.max(1,Math.round(Math.abs(dist)/120)))
+                    event.accepted = true
+                }
+            }
+            Ink {
+                anchors.centerIn: parent
+                visible: !!desk.stagingAttachments && !drafts.count
+                text: "正在准备附件…"; font.pixelSize: 12; color: Theme.muted
+                verticalAlignment: Text.AlignVCenter
+            }
+            delegate: Rectangle {
+                id: draft
+                required property var modelData
+                objectName: "draftAttachment_"+modelData.id
+                width: drafts.count > 1 ? drafts.cell : Math.min(chat.compact ? 196 : 236,drafts.width)
+                height: drafts.height-5; radius: 9
+                color: Theme.chip; border.color: Theme.line
+                RowLayout {
+                    anchors.fill: parent; anchors.margins: 5; spacing: 7
+                    FileGlyph {
+                        file: draft.modelData
+                        Layout.preferredWidth: chat.tiny ? 29 : 42
+                        Layout.preferredHeight: Layout.preferredWidth
+                    }
+                    Column {
+                        spacing: chat.tiny ? 0 : 3
+                        Layout.minimumWidth: 0; Layout.fillWidth: true
+                        Ink { width: parent.width; text: draft.modelData.fileName; font.pixelSize: 13; elide: Text.ElideMiddle }
+                        Ink { width: parent.width; text: draft.modelData.sizeText; color: Theme.muted; font.pixelSize: 11 }
+                    }
+                    ActionButton {
+                        objectName: "removeAttachment_"+draft.modelData.id
+                        glyph: "x"; hint: "移除 "+draft.modelData.fileName; extent: 30; iconSize: 15
+                        onClicked: { editor.forceActiveFocus(); desk.removeAttachment(draft.modelData.id) }
+                    }
+                }
+            }
+        }
         Item {
             id: writing
             x: editorBox.inner
             width: parent.width - x * 2
-            y: tools.y + tools.height
-            readonly property real maxEditorHeight: Math.max(38, chat.height * (chat.expanded ? 0.5 : 0.26))
+            y: drafts.y + drafts.height
+            readonly property real maxEditorHeight: Math.max(38, Math.min(chat.height * (chat.expanded ? 0.5 : 0.26),
+                                                                        chat.height - y - 80))
             height: desk.recording ? 43 : chat.expanded && !chat.tiny ? maxEditorHeight : Math.min(maxEditorHeight, Math.max(38, editor.contentHeight + 12))
             RowLayout {
                 anchors.fill: parent
@@ -417,6 +504,7 @@ Rectangle {
                     TextArea.flickable: TextArea {
                         id: editor
                         objectName: "messageEditor"
+                        onTextChanged: chat.saveDraft()
                         Accessible.name: "消息输入框"
                         placeholderText: "发消息给" + (chat.host.current.name || "设备") + (chat.host.currentTag ? " " + chat.host.currentTag : "") + "…"
                         textFormat: TextEdit.PlainText
@@ -433,9 +521,9 @@ Rectangle {
                             if ((event.key === Qt.Key_Enter || event.key === Qt.Key_Return) && !(event.modifiers & Qt.ShiftModifier)) {
                                 event.accepted = true
                                 chat.send()
-                            } else if (event.matches(StandardKey.Paste) && desk.clipboardHasImage()) {
+                            } else if (event.matches(StandardKey.Paste) && chat.loaded === chat.peerId &&
+                                       typeof desk.pasteAttachments === "function" && desk.pasteAttachments()) {
                                 event.accepted = true
-                                chat.pasteImage()
                             } else if (event.key === Qt.Key_Escape && (chat.quoted || chat.expanded)) {
                                 event.accepted = true
                                 chat.quoted = null
@@ -446,9 +534,12 @@ Rectangle {
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 }
                 ActionButton {
-                    objectName: "sendMessage"; glyph: "send"; hint: "Enter 发送，Shift + Enter 换行"
+                    objectName: "sendMessage"; glyph: "send"
+                    hint: chat.attachments.length > 0 && desk.transferOffers
+                          ? "发送文件邀请。对方接收后可直连，双方会看到彼此的网络地址。空间足够时也会归档。"
+                          : "Enter 发送，Shift + Enter 换行"
                     kind: "accent"; extent: 35; roundness: Theme.pocket ? 18 : 10
-                    enabled: !!editor.text.trim() && chat.host.activePeer && chat.loaded === chat.peerId
+                    enabled: chat.canSend
                     Layout.alignment: Qt.AlignBottom
                     Layout.bottomMargin: 1
                     onClicked: chat.send()
@@ -471,7 +562,7 @@ Rectangle {
                 }
                 ActionButton {
                     objectName: "sendVoice"
-                    glyph: "send"; hint: "结束录音并发送"; kind: "accent"; extent: 35
+                    glyph: "send"; hint: desk.transferOffers ? "发送语音邀请。对方接收后可直连，双方会看到彼此的网络地址。" : "结束录音并发送"; kind: "accent"; extent: 35
                     onClicked: desk.stopRecording(true)
                 }
             }

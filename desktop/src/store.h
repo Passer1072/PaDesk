@@ -20,6 +20,11 @@ public:
     QJsonObject get(const QString &kind, const QString &id) const;
     QList<QJsonObject> list(const QString &kind, const QString &peer = {}, int limit = 500,
                             int offset = 0) const;
+    QList<QJsonObject> earlier(const QString &peer, qint64 before, int limit = 41) const;
+    qint64 bytes(const QString &kind) const;
+    bool begin() { return m_db.transaction(); }
+    bool commit() { return m_db.commit(); }
+    void rollback() { m_db.rollback(); }
     QString lastError() const { return m_error; }
 private:
     QJsonObject decode(const QString &kind, const QString &id,

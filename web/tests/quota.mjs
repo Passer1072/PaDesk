@@ -1,6 +1,6 @@
 // Generated archive only, real PaCore accounting and real browser storage.
 import assert from 'node:assert/strict'
-import {fixture,action,screenshot,sign} from './fixture.mjs'
+import {archiveFixture as fixture,action,screenshot,sign} from './fixture.mjs'
 const doc=(name,n)=>({name,mimeType:'application/octet-stream',buffer:Buffer.alloc(n,42)})
 const independent=doc('保留的原件.bin',12*1024)
 const large=doc('窗外的春天.bin',5*1024*1024)
@@ -11,7 +11,7 @@ const choose=async(p,button,file)=>{
 const close=async p=>action(p,'关闭').click()
 const through=async(p,button)=>{
   await action(p,button).click()
-  if(button==='确认发送')await action(p,'传输记录').first().click()
+  if(button==='发送')await action(p,'传输记录').first().click()
   await p.locator('.jobs .job').first().filter({hasText:/已归档/}).waitFor()
   await close(p)
 }
@@ -32,14 +32,19 @@ await fixture(async({open,code,password,events})=>{
   await action(a,'批准设备').click()
   await b.locator('.workspace').waitFor()
   await action(a,'手机').first().click()
-  await action(a,'云盘').click()
+  const [opening]=await Promise.all([a.waitForResponse(r=>new URL(r.url()).pathname==='/v1/drive'),action(a,'云盘').click()])
+  const page=await opening.json()
+  if(page.history_sync){
+    assert.equal(page.file_quota_bytes,page.quota_bytes-Math.floor(page.quota_bytes/3))
+    large.buffer=Buffer.alloc(page.file_quota_bytes-independent.buffer.length,42)
+  }
   await choose(a,'上传文件',independent)
   await through(a,'上传')
   await choose(a,'添加文件',doc('旧会话.bin',1024*1024))
-  await through(a,'确认发送')
+  await through(a,'发送')
   const start=events.length
   await choose(a,'添加文件',large)
-  await action(a,'确认发送').click()
+  await action(a,'发送').click()
   await a.getByRole('heading',{name:'云盘空间不足'}).waitFor()
   assert.match(await a.locator('dialog[open] .warning').innerText(),/需要.*云盘可用/)
   assert(events.slice(start).some(([method,path,q])=>method==='GET'&&path==='/v1/drive'&&q.includes('limit=1')))
@@ -91,7 +96,7 @@ await fixture(async({open,code,password,events})=>{
   await a.setViewportSize({width:1100,height:750})
   await close(a)
   await choose(a,'添加文件',doc('最后一个字节.bin',1))
-  await action(a,'确认发送').click()
+  await action(a,'发送').click()
   await a.getByRole('heading',{name:'云盘空间不足'}).waitFor()
   await action(a,'管理云盘').click()
   await action(a,'下载 '+large.name).waitFor()

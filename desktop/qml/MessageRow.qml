@@ -66,8 +66,14 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: row.mine && !row.recalled
                 color: row.message.state === "failed" ? Theme.bad : Theme.muted
-                text: row.message.read ? "已读" : row.attachment ? "" : Theme.stateText(row.message.state)
+                text: row.message.read ? "已读" : row.attachment ? (row.message.seq>0 ? "已发送" : "") : Theme.stateText(row.message.state)
                 font.pixelSize: 11
+            }
+            Ink {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: desk.historySync && !row.recalled && row.message.seq > 0 && row.usable >= 252
+                text: row.message.archived ? "云端已同步" : row.message.available === false ? "仅本机" : "云端待同步"
+                color: Theme.muted; font.pixelSize: 11
             }
             Glyph {
                 visible: row.mine && row.message.read && !row.recalled

@@ -7,7 +7,10 @@ Sheet {
     property bool requesting: false
     objectName: "inviteSheet"
     title: "添加好友"
-    helpText: "好友码用于绑定两台设备，不授予远控或服务器管理权限。成员邀请码用于注册独立账号。"
+    helpText: (desk.accountFriends
+               ? "好友关系随账号同步。双方已批准的设备可互发消息和文件，之后批准的设备也会加入。"
+               : "好友码用于绑定当前两台设备。")
+              + "文件直连需逐台授权。好友不能远控或管理服务器。成员邀请码用于注册独立账号。"
     onAboutToShow: {
         requesting = false
         desk.clearInvite()
@@ -32,12 +35,16 @@ Sheet {
         id: accept
         width: parent.width
         objectName: "acceptInvite"
-        text: "绑定这台设备"
+        text: desk.accountFriends ? "添加好友" : "绑定这台设备"
         kind: "accent"
         enabled: !!code.text.trim() && !desk.busy
         onClicked: {
             const value = code.text.trim()
-            invite.host.confirm("使用好友码绑定设备？", "本机「" + desk.deviceName + "」将与邀请码对应设备建立文件会话。", "确认绑定", () => {
+            const sync = desk.accountFriends
+            const message = sync
+                ? "双方账号已批准的设备可互发消息和文件，之后批准的设备也会加入。重新配对仅恢复本次两台设备的访问。文件直连需单独授权，不开放远控。"
+                : "本机「" + desk.deviceName + "」将与邀请码对应设备建立文件会话。"
+            invite.host.confirm(sync ? "使用好友码添加好友？" : "使用好友码绑定设备？", message, sync ? "确认添加" : "确认绑定", () => {
                 desk.acceptInvite(value)
                 code.clear()
                 invite.close()
@@ -84,7 +91,10 @@ Sheet {
             width: parent.width - 26
             anchors.centerIn: parent
             spacing: 9
-            Ink { text: desk.inviteKind === "member" ? "成员注册邀请码" : "好友码"; color: Theme.muted; font.pixelSize: 13 }
+            Ink {
+                text: desk.inviteKind === "member" ? "成员注册邀请码" : desk.accountFriends ? "好友码 · 账号同步" : "好友码"
+                color: Theme.muted; font.pixelSize: 13
+            }
             Ink {
                 text: desk.inviteCode
                 objectName: "createdCode"

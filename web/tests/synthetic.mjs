@@ -1,12 +1,31 @@
 // A synthetic approved peer used only by local browser integration tests.
 // Works exclusively against the on-demand disposable 127.0.0.1 fixture.
 import sodium from 'libsodium-wrappers-sumo'
-import {randomUUID} from 'node:crypto'
+import {randomUUID,randomFillSync} from 'node:crypto'
+import {readFile} from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import {action} from './fixture.mjs'
 await sodium.ready
 const b64=buf=>Buffer.from(buf).toString('base64')
 const raw=str=>Buffer.from(str,'base64')
+// The test-only native-shaped peer uses the same generated client engine as
+// the UI. It receives no browser secret or session, and never logs the packets.
+async function step(data){
+  const wasm=await readFile(new URL('../src/account-engine.wasm',import.meta.url))
+  const {instance}=await WebAssembly.instantiate(wasm,{env:{padesk_random:(p,n)=>{
+    randomFillSync(new Uint8Array(instance.exports.memory.buffer,p,n))
+    return 0
+  }}})
+  const a=instance.exports,p=a.padesk_allocate()
+  const input=Buffer.from(JSON.stringify(data))
+  try{
+    assert(input.length<16384)
+    new Uint8Array(a.memory.buffer,p,input.length).set(input)
+    const n=a.padesk_account_run(p,input.length,p+16384,16384)
+    assert(n>0&&n<=16384)
+    return JSON.parse(new TextDecoder().decode(new Uint8Array(a.memory.buffer,p+16384,n)))
+  }finally{input.fill(0);a.padesk_release(p)}
+}
 export async function peer(root,viewer,username,password,name='Windows 测试窗',caps=['chat','files','remote-host-v1']){
   assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(root))
   const keys=sodium.crypto_box_keypair()
@@ -20,13 +39,27 @@ export async function peer(root,viewer,username,password,name='Windows 测试窗
   const public_key=b64(keys.publicKey)
   const c=await request('/auth/challenge',{public_key})
   const proof=b64(sodium.crypto_box_seal_open(raw(c.box),keys.publicKey,keys.privateKey))
-  const {device,token}=await request('/auth/login',{username,password,name,public_key,platform:'windows',proof,challenge_id:c.id})
+  const common={username,name,public_key,platform:'windows',proof,challenge_id:c.id}
+  let auth
+  if(c.opaque===1){
+    const {legacy_salt}=await request('/auth/opaque/options',{username})
+    const start=await step({op:'begin',mode:'login',password,legacy_salt})
+    const {id,reply}=await request('/auth/opaque/start',{...common,mode:'login',request:start.request})
+    const end=await step({op:'finish',state:start.state,password,reply})
+    auth=await request('/auth/opaque/finish',{id,proof:end.proof})
+  }else auth=await request('/auth/login',{...common,password})
+  const {device,token}=auth
   assert.equal(device.status,'pending')
-  await viewer.locator('.peerList .peer').filter({hasText:name}).first().click()
-  await action(viewer,'批准设备').click()
+  assert.match(device.id,/^[0-9a-f-]{36}$/)
+  await viewer.locator('.peerList .peer[data-id="'+device.id+'"]:has(.pendingLabel)').click()
+  const [approved]=await Promise.all([
+    viewer.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/v1/devices/'+device.id+'/approve'),
+    action(viewer,'批准设备').click()
+  ])
+  assert(approved.ok())
   const api=(path,data,method,expected)=>request(path,data,token,method,expected)
   await api('/devices/heartbeat',{capabilities:caps})
-  const partner=(await api('/devices')).devices.find(d=>d.platform==='web'&&d.status==='active')
+  const partner=(await api('/devices')).devices.find(d=>d.user_id===device.user_id&&d.platform==='web'&&d.status==='active')
   assert(partner)
   const pub=raw(partner.public_key)
   const seal=packet=>{

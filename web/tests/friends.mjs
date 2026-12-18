@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import {fixture,sign,action,screenshot} from './fixture.mjs'
 import {peer} from './synthetic.mjs'
+import {ready,enterFriend,chooseDevice,friendDevices,manageFriend} from './friend-navigation.mjs'
 import {setTimeout as delay} from 'node:timers/promises'
 await fixture(async({open,root,code,password,events,errors})=>{
   const a=await open(),b=await open(375,720,true)
   await sign(a,'tester-owner',password,'书房电脑',code)
-  await a.locator('.noPeers').waitFor()
-  const extra=await peer(root,a,'tester-owner',password,'卧室电脑',['chat','files'])
+  await ready(a.locator('.noPeers'))
+  const extra=await peer(root,a,'tester-owner',password,'卧室电脑',['chat','files','remote-host-v1'])
   const invite=async(p,name)=>{
     await p.locator('.top [aria-label=添加设备或好友]').click()
     await action(p,name).click()
@@ -15,25 +16,30 @@ await fixture(async({open,root,code,password,events,errors})=>{
     return token
   }
   await sign(b,'tester-friend',password,'好友平板',await invite(a,'邀请新成员'))
-  await b.locator('.noPeers').waitFor()
+  await ready(b.locator('.noPeers'))
   assert.equal(await b.locator('.peer').count(),0)
   const pairCode=await invite(a,'生成好友码')
   await b.locator('.top [aria-label=添加设备或好友]').click()
   assert.equal(await action(b,'邀请新成员').count(),0)
   await b.getByLabel('好友码',{exact:true}).fill(pairCode)
   await action(b,'添加好友').click()
-  await a.locator('.friend').first().waitFor()
-  await a.locator('.friend').first().click()
+  await enterFriend(a,'好友平板')
+  await manageFriend(a)
   await action(a,'设置备注').click()
   await a.getByLabel('备注名',{exact:true}).fill('小李 · 同事')
   await action(a,'保存').click()
   await a.locator('.friend').getByText('小李 · 同事',{exact:true}).waitFor()
   await b.locator('.friend').getByText('tester-owner',{exact:true}).waitFor()
   assert.equal(await b.locator('.friend').filter({hasText:'小李'}).count(),0)
-  await a.locator('.friend').click()
-  await action(a,'好友平板').click()
-  await b.locator('.friend').click()
-  await action(b,'书房电脑').click()
+  await enterFriend(a,'好友平板')
+  await enterFriend(b)
+  await action(b,'返回设备').click()
+  if(await friendDevices(b).filter({hasText:'卧室电脑'}).count()){
+    await chooseDevice(b,'卧室电脑')
+    assert.equal(await action(b,'远程桌面').count(),0,'A paired remote-capable host must not expose remote control to a friend')
+    await action(b,'返回设备').click()
+  }
+  await chooseDevice(b,'书房电脑')
   assert.equal(await action(b,'远程桌面').count(),0)
   assert.equal(await action(a,'远程桌面').count(),0)
   const msg='约好明天再发照片'
@@ -76,14 +82,14 @@ await fixture(async({open,root,code,password,events,errors})=>{
   await action(b,'关闭').click()
   assert(events.filter(([m,u])=>m==='POST'&&u.endsWith('/direct')).length===3)
   console.log('PASS device-by-device IP consent, mutual approval, revocation')
-  await a.locator('.friend').click()
+  await manageFriend(a)
   await action(a,'删除好友').click()
   await action(a,'取消').click()
-  await a.locator('.friend').click()
+  await manageFriend(a)
   await action(a,'删除好友').click()
   await action(a,'删除好友').click()
-  await a.locator('.friend').waitFor({state:'hidden'})
-  await b.locator('.friend').waitFor({state:'hidden'})
+  await a.locator('.friend').waitFor({state:'detached'})
+  await b.locator('.friend').waitFor({state:'detached'})
   await delay(250)
   assert.equal(await a.locator('.history').getByText(msg,{exact:true}).count(),0)
   assert.equal(await b.locator('.history .bubble').count(),0)

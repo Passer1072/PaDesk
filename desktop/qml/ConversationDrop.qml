@@ -35,15 +35,8 @@ DropArea {
         }
         if (session) session.conversation()
         if (!host.stillSelected(id)) { event.accepted = false; return }
-        const names = paths.slice(0, 5).map(p => {
-            try { return decodeURIComponent(p.replace(/\/$/, "").split("/").pop()) }
-            catch (e) { return p.split("/").pop() }
-        })
-        event.accept(Qt.CopyAction)
-        const owner = host
-        owner.confirm("发送到 " + targetName + "？", targetIdentity + "\n共 " + paths.length + " 项\n"
-                      + names.join("\n") + (paths.length > 5 ? "\n…" : ""),
-                      "发送附件", () => { if (owner.stillSelected(id)) desk.sendFilesTo(paths, id) })
+        if (desk.stageFilesTo(paths,id)) event.accept(Qt.CopyAction)
+        else event.accepted = false
     }
     Rectangle {
         anchors.fill: parent
@@ -55,7 +48,7 @@ DropArea {
             anchors.centerIn: parent; width: parent.width - 24; spacing: 8
             Glyph { visible: drop.height > 134; anchors.horizontalCenter: parent.horizontalCenter; name: "upload"; ink: Theme.accent; size: 32 }
             Ink {
-                width: parent.width; text: "发送到 " + drop.targetName + " 的会话"
+                width: parent.width; text: "添加到 " + drop.targetName + " 的草稿"
                 color: Theme.accent; font.weight: Font.DemiBold
                 horizontalAlignment: Text.AlignHCenter
             }

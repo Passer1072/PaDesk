@@ -63,30 +63,30 @@ QString terminalProgram() {
 void Desk::chooseFiles() {
     const auto peer = m_selectedDeviceId;
     if (!validPeer(peer)) return fail(QStringLiteral("请选择一个接收设备。"));
-    auto *picker = dialog(QStringLiteral("发送文件"), QFileDialog::ExistingFiles);
+    auto *picker = dialog(QStringLiteral("添加文件"), QFileDialog::ExistingFiles);
     connect(picker, &QFileDialog::filesSelected, this, [this, peer, epoch = m_epoch](const QStringList &files) {
         if (epoch != m_epoch || peer != m_selectedDeviceId) return;
-        for (const auto &path : files) startUpload(peer, path);
+        stagePaths(files,peer);
     });
     picker->open();
 }
 void Desk::chooseImages() {
     const auto peer = m_selectedDeviceId;
     if (!validPeer(peer)) return fail(QStringLiteral("请选择一个接收设备。"));
-    auto *picker = dialog(QStringLiteral("发送原图"), QFileDialog::ExistingFiles);
+    auto *picker = dialog(QStringLiteral("添加原图"), QFileDialog::ExistingFiles);
     picker->setNameFilter(QStringLiteral("图片 (*.png *.jpg *.jpeg *.gif *.bmp *.webp *.heic *.avif)"));
     connect(picker, &QFileDialog::filesSelected, this, [this, peer, epoch = m_epoch](const QStringList &files) {
         if (epoch != m_epoch || peer != m_selectedDeviceId) return;
-        for (const auto &path : files) startUpload(peer, path);
+        stagePaths(files,peer);
     });
     picker->open();
 }
 void Desk::chooseFolder() {
     const auto peer = m_selectedDeviceId;
     if (!validPeer(peer)) return fail(QStringLiteral("请选择一个接收设备。"));
-    auto *picker = dialog(QStringLiteral("发送文件夹"), QFileDialog::Directory);
+    auto *picker = dialog(QStringLiteral("添加文件夹"), QFileDialog::Directory);
     connect(picker, &QFileDialog::fileSelected, this, [this, peer, epoch = m_epoch](const QString &path) {
-        if (epoch == m_epoch && peer == m_selectedDeviceId) startUpload(peer, path);
+        if (epoch == m_epoch && peer == m_selectedDeviceId) stagePaths({path},peer);
     });
     picker->open();
 }
@@ -163,17 +163,7 @@ void Desk::sendClipboardImage() {
     discardClipboardImage();
     if (!validPeer(peer) || m_selectedDeviceId != peer || image.isNull())
         return fail(QStringLiteral("图片或接收设备已变化，请重新粘贴。"));
-    const auto folder = QDir(m_profilePath).filePath("outgoing");
-    const auto path = QDir(folder).filePath(QStringLiteral("截图-") + newId() + ".png");
-    worker([folder, path, image] {
-        QSaveFile file(path);
-        return QDir().mkpath(folder) && Files::safeSource(folder) && file.open(QIODevice::WriteOnly) &&
-            image.save(&file, "PNG") && file.commit();
-    }, [this, path, peer](bool saved) {
-        if (!saved) return fail(QStringLiteral("无法保存剪贴板图片。"));
-        if (!validPeer(peer)) return fail(QStringLiteral("接收设备已失去授权。"));
-        startUpload(peer, path, "image");
-    });
+    stageImage(image,peer);
 }
 
 bool Desk::audioAvailable() const { return !QMediaDevices::defaultAudioInput().isNull(); }

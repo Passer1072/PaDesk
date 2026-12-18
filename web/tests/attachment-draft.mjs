@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import {fixture,sign,action,screenshot} from './fixture.mjs'
+import {approveDevice,ready,invite,pair,enterFriend} from './friend-navigation.mjs'
+
+assert(!process.env.PADESK_QA_MODE)
+const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2+wAAAABJRU5ErkJggg==','base64')
+const binary=name=>({name,mimeType:'application/octet-stream',buffer:Buffer.alloc(29,33)})
+const choose=async(p,button,items)=>{
+  const [picker]=await Promise.all([p.waitForEvent('filechooser'),action(p,button).click()])
+  await picker.setFiles(items)
+}
+const frames=p=>p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))))
+const editor=p=>p.locator('.composerText')
+const chips=p=>p.locator('.draftShelf .draftItem')
+const settle=async(p,n)=>{
+  if(n)await chips(p).nth(n-1).waitFor()
+  await frames(p)
+  assert.equal(await chips(p).count(),n)
+  assert.equal(await p.locator('dialog[open]').count(),0)
+  assert.equal(await p.locator('.draftShelf').isVisible(),!!n)
+}
+const inject=(p,operation,name,picture=false)=>editor(p).evaluate((el,args)=>{
+  const {operation,name,picture,data}=args
+  const transfer=new DataTransfer()
+  transfer.items.add(new File([picture?Uint8Array.from(data):'test'],name,{type:picture?'image/png':'application/octet-stream'}))
+  const e=new Event(operation,{bubbles:true,cancelable:true})
+  Object.defineProperty(e,operation==='paste'?'clipboardData':'dataTransfer',{value:transfer})
+  if(el.dispatchEvent(e))throw Error('file event was not handled')
+},{operation,name,picture,data:Array.from(png)})
+const fit=async(p,width,height)=>{
+  await p.setViewportSize({width,height});await frames(p)
+  await p.locator('.draftList').evaluate(el=>{el.scrollLeft=0});await frames(p)
+  const issues=await p.evaluate(()=>{
+    const errors=[]
+    const h=document.querySelector('.history')
+    if(h.clientHeight<40)errors.push('no scrollable history '+h.clientHeight)
+    if(document.documentElement.scrollWidth>innerWidth+1)errors.push('horizontal overflow')
+    for(const selector of ['.draftShelf','.draftStep','.draftItem:first-child','.draftItem:first-child .removeDraft','.clearDrafts','.composerText','.send','.tools .iconBtn']){
+      for(const n of document.querySelectorAll(selector)){
+        const r=n.getBoundingClientRect()
+        if(!r.height)continue
+        if(r.left<-1||r.right>innerWidth+1||r.bottom>innerHeight+1||r.top<0)errors.push(selector+' clipped')
+        if(!n.contains(document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2)))errors.push(selector+' hidden')
+      }
+    }
+    return errors
+  })
+  await screenshot(p,'draft-shelf-'+width+'x'+height)
+  assert.deepEqual(issues,[],String([width,height]))
+  await action(p,'下一页附件').click()
+  const shelf=p.locator('.draftList')
+  await p.waitForFunction(()=>document.querySelector('.draftList').scrollLeft>0)
+  await shelf.focus()
+  await p.keyboard.press('End')
+  await p.waitForFunction(()=>document.querySelector('[aria-label="下一页附件"]').disabled)
+  await action(p,'上一页附件').click()
+  await p.waitForFunction(()=>!document.querySelector('[aria-label="下一页附件"]').disabled)
+  await shelf.focus()
+  await p.keyboard.press('Home')
+  await p.waitForFunction(()=>document.querySelector('[aria-label="上一页附件"]').disabled)
+  await shelf.evaluate(el=>el.dispatchEvent(new WheelEvent('wheel',{deltaY:110,bubbles:true,cancelable:true})))
+  await p.waitForFunction(()=>document.querySelector('.draftList').scrollLeft>0)
+  await editor(p).focus()
+}
+await fixture(async({open,code,password,events,tmp,root})=>{
+  const offers=(await (await fetch(root+'/v1/health')).json()).transfer_offers===1
+  const a=await open(1200,780),b=await open(),c=await open()
+  const art=await a.evaluate(async()=>{
+    const img=new Image()
+    img.src='/harbor.svg';await img.decode()
+    const canvas=document.createElement('canvas')
+    canvas.width=640;canvas.height=800
+    canvas.getContext('2d').drawImage(img,0,0)
+    return canvas.toDataURL().split(',')[1]
+  })
+  await sign(a,'draft-owner',password,'主机',code)
+  await ready(a.locator('.noPeers'))
+  await sign(b,'draft-owner',password,'平板')
+  await approveDevice(a,b,'平板')
+  await sign(c,'linxia',password,'工作站',await invite(a,'邀请新成员'))
+  await ready(c.locator('.noPeers'))
+  await b.context().close()
+  await pair(a,c)
+  await enterFriend(c,'主机')
+  await enterFriend(a,'工作站')
+  await editor(c).fill('上次那组港口夜景可以发我一份吗？')
+  await action(c,'发送').click()
+  await a.locator('.history .messageText').filter({hasText:'港口夜景'}).waitFor()
+  const mark=events.length
+  const writes=()=>events.slice(mark).filter(([m,u])=>m==='PUT'||m==='POST'&&['/v1/transfers','/v1/messages','/v1/rtc/offer','/v1/sessions'].includes(u))
+  const text='原图和源文件都在这里。\n这次选了蓝调时刻的照片，\n另外附上导出的印刷版。\n你看看哪张适合做封面？'
+  await editor(a).fill(text)
+  await choose(a,'原图或视频',{name:'夜航.png',mimeType:'image/png',buffer:Buffer.from(art,'base64')})
+  await settle(a,1)
+  await a.waitForFunction(()=>document.querySelector('.draftThumb img')?.naturalWidth===640)
+  await choose(a,'添加文件',[binary('资料.zip'),binary('移除这一件.txt')])
+  await settle(a,3)
+  await action(a,'移除 移除这一件.txt').click()
+  await settle(a,2)
+  const folder=path.join(tmp,'印刷版')
+  await fs.mkdir(folder)
+  await fs.writeFile(path.join(folder,'本地原件.txt'),'仅本机')
+  await choose(a,'文件夹',folder)
+  await settle(a,3)
+  await inject(a,'drop','拖入的工作资料-长名称-需展示完整扩展名.zip')
+  await settle(a,4)
+  await inject(a,'paste','粘贴图片.png',true)
+  await settle(a,5)
+  await inject(a,'paste','粘贴文档.txt')
+  await settle(a,6)
+  assert.equal(await editor(a).inputValue(),text)
+  await action(a,'平板').first().click()
+  await settle(a,0)
+  assert(await action(a,'发送').isDisabled())
+  await inject(a,'drop','另一个设备的文件.bin')
+  await settle(a,1)
+  await enterFriend(a,'工作站')
+  await settle(a,6)
+  assert.equal(await editor(a).inputValue(),text)
+  assert.deepEqual(writes(),[])
+  await a.locator('.toast').waitFor({state:'hidden'})
+  for(const [width,height] of [[1280,760],[844,390],[390,720],[360,480],[360,294],[320,294]])await fit(a,width,height)
+  assert.deepEqual(writes(),[])
+  assert.equal(await a.locator('.history .fileCard,.history .pendingFile').count(),0)
+  await chips(a).first().locator('button').focus()
+  await a.keyboard.press('ArrowRight')
+  await a.keyboard.press('Delete')
+  await settle(a,5)
+  assert.equal(await action(a,'移除 资料.zip').count(),0)
+  await action(a,'清空待发送附件').click()
+  await settle(a,0)
+  assert.equal(await editor(a).inputValue(),text)
+  await editor(a).fill('')
+  assert(await action(a,'发送').isDisabled())
+  await inject(a,'paste','通过粘贴发送.png',true)
+  await inject(a,'drop','拖放发送.zip')
+  await settle(a,2)
+  await editor(a).fill('保留换行')
+  await editor(a).press('Shift+Enter')
+  await editor(a).pressSequentially('OK')
+  assert.equal(await editor(a).inputValue(),'保留换行\nOK')
+  assert.deepEqual(writes(),[])
+  await editor(a).press('Enter')
+  await c.locator('.history .fileCard').nth(1).waitFor({timeout:24000})
+  await c.locator('.history .messageText').filter({hasText:'保留换行'}).waitFor()
+  assert.equal(await c.locator('.history .messageText').filter({hasText:'保留换行'}).textContent(),'保留换行\nOK')
+  await settle(a,0)
+  assert.equal(writes().filter(([,u])=>u==='/v1/transfers').length,offers?0:2)
+  if(offers)assert.equal(await action(c,'接收').count(),2)
+  assert.equal(writes().filter(([,u])=>u==='/v1/messages').length,3)
+  // Keep the recipient online while proving a draft is never replayed.
+  // Closing its context would correctly promote the two *sent* invitations.
+  if(!offers)await c.context().close()
+  await a.setViewportSize({width:1200,height:780})
+  await action(a,'平板').first().click()
+  await settle(a,1)
+  const count=writes().length
+  await a.reload()
+  await sign(a,'draft-owner',password,'主机')
+  await ready(action(a,'平板').first())
+  await action(a,'平板').first().click()
+  await settle(a,0)
+  assert.equal(writes().length,count,'stale attachment sent after reload')
+  console.log('PASS preview, multiple selection, remove, clear, image paste, folder, drop, isolated conversations, no requests before Enter or on reload, exact multiline and two files')
+})

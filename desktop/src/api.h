@@ -49,6 +49,9 @@ signals:
     void sessionExpired();
     void sessionReset();
 private:
+    friend class Desk;
+    void fallbackFile(const QString &id, qint64 size, const QByteArray &body,
+                      const QByteArray &sha, Callback done);
     void request(const QUrl &origin, const QByteArray &method, const QString &path,
                  const QByteArray &body, const QByteArray &sha, bool binary, Callback done,
                  bool probe = false);

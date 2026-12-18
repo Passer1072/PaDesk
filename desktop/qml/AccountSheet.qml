@@ -10,6 +10,7 @@ Sheet {
     subtitle: (desk.displayName || desk.loginName) + (desk.owner ? "  ·  所有者" : "")
     preferredWidth: 474
     property QuotaSheet memberQuotas: QuotaSheet {}
+    onAboutToShow: if (desk.owner && desk.canRecover) desk.refreshRecovery()
     OptionRow {
         objectName: "manageMemberQuotas"
         visible: desk.owner
@@ -48,6 +49,20 @@ Sheet {
             detail: "本机"
             glyph: "pc"; navigate: true
             onClicked: account.host.details({id: desk.deviceId})
+        }
+        OptionRow {
+            width: parent.width
+            objectName: "openAccountSecurity"
+            text: "账号安全"; glyph: "shield"; navigate: true
+            detail: desk.owner && desk.recoveries?.length ? "待处理恢复申请 " + desk.recoveries.length : ""
+            visible: !!desk.canRecover
+            onClicked: account.host.securityPanel()
+        }
+        OptionRow {
+            width: parent.width
+            objectName: "openAccountStorage"
+            text: "存储管理"; glyph: "cloud"; navigate: true
+            onClicked: account.host.storagePanel()
         }
         OptionRow {
             width: parent.width
@@ -144,7 +159,7 @@ Sheet {
             text: "退出登录"
             glyph: "logout"
             destructive: true
-            onClicked: account.host.confirm("退出登录？", "当前设备将断开连接，尚未发送的草稿会丢失。",
+            onClicked: account.host.confirm("退出登录？", "当前设备将断开连接，本机记录和草稿保留。",
                                            "退出登录", () => { account.close(); desk.logout() }, true)
         }
     }

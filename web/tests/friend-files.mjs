@@ -1,8 +1,9 @@
 // All files are inert buffers. No executable is read, downloaded or launched.
 // Both accounts belong to this disposable loopback fixture only.
 import assert from 'node:assert/strict'
-import {action,fixture,screenshot,sign} from './fixture.mjs'
+import {action,archiveFixture as fixture,screenshot,sign} from './fixture.mjs'
 import {unavailableFileChannel} from './simulated-https.mjs'
+import {ready,enterFriend as friend} from './friend-navigation.mjs'
 
 assert(!process.env.PADESK_QA_MODE,'Only isolated loopback fixtures are supported')
 process.env.PADESK_QA_BLOCK_SW='1'
@@ -12,11 +13,6 @@ const size=1250000
 const pending=p=>p.locator('.history .pendingFile[data-pending-file]')
 const messages=p=>p.locator('.history [data-mid] [data-file]')
 const close=p=>action(p,'关闭').click()
-async function friend(p,name){
-  await p.locator('.peerList .friend').click()
-  await action(p,name).click()
-  await p.locator('.composerText').waitFor()
-}
 async function pair({open,code,password,root},simulate){
   const a=await open(),b=await open(390,844,true)
   const finish=simulate?await unavailableFileChannel(a,root):undefined
@@ -28,9 +24,9 @@ async function pair({open,code,password,root},simulate){
     return code
   }
   await sign(a,user,password,sender,code)
-  await a.locator('.noPeers').waitFor()
+  await ready(a.locator('.noPeers'))
   await sign(b,'qa-friend-recipient',password,target,await invite('邀请新成员'))
-  await b.locator('.noPeers').waitFor()
+  await ready(b.locator('.noPeers'))
   const link=await invite('生成好友码')
   await b.locator('.top [aria-label="添加设备或好友"]').click()
   await b.getByLabel('好友码',{exact:true}).fill(link)
@@ -51,9 +47,10 @@ async function pair({open,code,password,root},simulate){
 async function send(p,name){
   const [picker]=await Promise.all([p.waitForEvent('filechooser'),action(p,'添加文件').click()])
   await picker.setFiles({name,mimeType:'application/octet-stream',buffer:Buffer.alloc(size,0x31)})
-  const summary=await p.locator('dialog[open] .confirmFiles').textContent()
-  assert(summary.includes(target)&&summary.includes(name),'missing recipient or filename before send')
-  await action(p,'确认发送').click()
+  const draft=p.locator('.draftShelf')
+  await draft.waitFor()
+  assert((await draft.getAttribute('aria-label')).includes(target)&&(await draft.textContent()).includes(name),'missing recipient or filename before send')
+  await action(p,'发送').click()
   await p.locator('dialog[open]').waitFor({state:'hidden'})
 }
 async function narrow(p){
@@ -136,9 +133,10 @@ await fixture(async ctx=>{
   const drive=a.waitForResponse(r=>new URL(r.url()).pathname==='/v1/drive'&&r.ok())
   await a.locator('dialog[open] .segmented').getByRole('button',{name:'云盘'}).click()
   const page=await (await drive).json()
-  assert.equal(page.used_bytes,0)
+  assert.equal(page.used_bytes,page.chat_bytes??0)
+  if(page.history_sync)assert.equal(page.chat_count,1,'Only the delivered text can be billed to chat history')
   assert.equal(page.reserved_bytes,size)
-  assert.equal(page.available_bytes,page.quota_bytes-size)
+  assert.equal(page.available_bytes,(page.file_quota_bytes??page.quota_bytes)-size)
   assert.deepEqual(page.items.map(t=>[t.id,t.state]),[[id,'uploading']])
   const row=a.locator('dialog[open] .driveRow[data-state=uploading]')
   await row.waitFor()
@@ -200,9 +198,9 @@ await fixture(async ctx=>{
   const cleared=a.waitForResponse(r=>new URL(r.url()).pathname==='/v1/drive'&&r.ok())
   await action(a,'云盘').click()
   const empty=await (await cleared).json()
-  assert.equal(empty.used_bytes,0)
+  assert.equal(empty.used_bytes,empty.chat_bytes??0)
   assert.equal(empty.reserved_bytes,0)
-  assert.equal(empty.available_bytes,empty.quota_bytes)
+  assert.equal(empty.available_bytes,empty.file_quota_bytes??empty.quota_bytes)
   assert.deepEqual(empty.items,[])
   assert.equal(sends.length,0)
   assert.equal(await messages(b).count(),0)

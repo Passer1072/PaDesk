@@ -3,6 +3,13 @@ import {localArchive,allowHttpChunks} from './archive-policy'
 import {chunkSize,validId} from './types'
 import {localView,pieceDigest} from './keys'
 
+// Only transport failures are eligible. Rejected authorization, bad SDP,
+// data integrity errors and explicit cancellation must remain failures.
+export class ChannelUnavailable extends Error {}
+interface SmallFile {
+  size:number; onStart:()=>void
+}
+
 export async function gather(pc:RTCPeerConnection,ms=8000){
   if(pc.iceGatheringState==='complete')return
   await new Promise<void>((resolve,reject)=>{
@@ -10,7 +17,7 @@ export async function gather(pc:RTCPeerConnection,ms=8000){
       pc.removeEventListener('icegatheringstatechange',changed)
       clearTimeout(timer)
       if(pc.localDescription?.sdp.includes('a=candidate:'))resolve()
-      else reject(Error('本机没有可用网络路径'))
+      else reject(new ChannelUnavailable('本机没有可用网络路径'))
     }
     const changed=()=>{if(pc.iceGatheringState==='complete')finish()}
     const timer=setTimeout(finish,ms)
@@ -106,12 +113,22 @@ export class Archive {
     this.pc=undefined
     this.dc=undefined
   }
+  private async offer(description:RTCSessionDescriptionInit&{trickle?:boolean},signal:AbortSignal){
+    try{return await this.api.post<ArchiveAnswer>('/rtc/offer',description,25000,signal)}
+    catch(e){
+      signal.throwIfAborted()
+      if(e instanceof TypeError)throw new ChannelUnavailable('文件通道连接中断，请检查网络')
+      throw e
+    }
+  }
   private async channel(signal:AbortSignal){
     signal.throwIfAborted()
     if(this.dc?.readyState==='open')return this.dc
     this.close()
-    if(!window.RTCPeerConnection)throw Error('此浏览器无法建立 WebRTC 直连')
-    const pc=this.pc=new RTCPeerConnection({iceServers:localArchive?[]:[{urls:'stun:stun.cloudflare.com:3478'}]})
+    if(!window.RTCPeerConnection)throw new ChannelUnavailable('此浏览器无法建立 WebRTC 直连')
+    let pc:RTCPeerConnection
+    try{pc=this.pc=new RTCPeerConnection({iceServers:localArchive?[]:[{urls:'stun:stun.cloudflare.com:3478'}]})}
+    catch{throw new ChannelUnavailable('此浏览器无法建立 WebRTC 直连')}
     const dc=this.dc=pc.createDataChannel('pacore-files-v1',{ordered:true})
     dc.binaryType='arraybuffer'
     dc.bufferedAmountLowThreshold=256*1024
@@ -128,7 +145,7 @@ export class Archive {
       complete=String(pc.iceGatheringState)==='complete'
       try{
         signal.throwIfAborted()
-        answer=await this.api.post<ArchiveAnswer>('/rtc/offer',{...pc.localDescription!.toJSON(),trickle:true},25000,signal)
+        answer=await this.offer({...pc.localDescription!.toJSON(),trickle:true},signal)
       }catch(e){
         if(!(e instanceof ServiceError&&e.status===400))throw e
         this.fast=false
@@ -137,7 +154,7 @@ export class Archive {
     if(!answer){
       await gather(pc)
       signal.throwIfAborted()
-      answer=await this.api.post<ArchiveAnswer>('/rtc/offer',pc.localDescription!.toJSON(),25000,signal)
+      answer=await this.offer(pc.localDescription!.toJSON(),signal)
     }
     if(answer.type!=='answer'||typeof answer.sdp!=='string'||answer.sdp.length>65536||!answer.sdp.startsWith('v=0'))throw Error('PaCore 直连应答无效')
     if(this.pc!==pc||this.api.signal.aborted)throw new DOMException('已退出','AbortError')
@@ -151,7 +168,7 @@ export class Archive {
       await opened(dc,continuing?22000:15000)
     }catch{
       if(this.pc===pc&&trickle&&!signal.aborted)this.fullNext=true
-      throw Error('PaCore 已响应，但 WebRTC 文件通道未连通。可切换网络后继续传输。')
+      throw new ChannelUnavailable('PaCore 已响应，但 WebRTC 文件通道未连通。可切换网络后继续传输。')
     }
     return dc
   }
@@ -186,7 +203,66 @@ export class Archive {
       await pc.addIceCandidate({candidate:c.candidate,sdpMLineIndex:0}).catch(()=>{})
     }
   }
-  request(id:string,index:number,size:number,put?:Uint8Array,progress?:(bytes:number)=>void){
+  private async connect(signal:AbortSignal,short:boolean){
+    if(!short)return this.channel(signal)
+    const attempt=new AbortController()
+    const cancel=()=>attempt.abort()
+    signal.addEventListener('abort',cancel,{once:true})
+    let timer=0
+    try{
+      return await Promise.race([this.channel(attempt.signal),new Promise<never>((_,reject)=>{
+        timer=window.setTimeout(()=>{
+          reject(new ChannelUnavailable('文件通道连接超时'))
+          attempt.abort()
+        },4000)
+      })])
+    }catch(e){
+      if(e instanceof DOMException&&['TimeoutError','NetworkError'].includes(e.name))
+        throw new ChannelUnavailable('文件通道连接超时')
+      throw e
+    }finally{
+      clearTimeout(timer)
+      signal.removeEventListener('abort',cancel)
+    }
+  }
+  private async smallFile(id:string,size:number,signal:AbortSignal,sha:string,put?:Uint8Array,progress?:(bytes:number)=>void){
+    if(!this.api.smallFileLimit||size<=40||size>this.api.smallFileLimit+40||put&&put.length!==size)
+      throw Error('附件超出备用通道限制')
+    const path='/transfers/'+id+'/fallback'
+    signal.throwIfAborted()
+    return this.api.response(path,put?{
+      signal,method:'PUT',body:Uint8Array.from(put),
+      headers:{'Content-Type':'application/octet-stream','X-Chunk-SHA256':sha}
+    }:{signal,method:'GET'},async r=>{
+      if(r.status!==200||r.redirected||new URL(r.url).origin!==location.origin)throw Error('备用通道响应无效')
+      if(put){
+        if((await r.json())?.ok!==true)throw Error('备用通道未确认归档')
+        signal.throwIfAborted()
+        return new Uint8Array()
+      }
+      const digest=r.headers.get('x-chunk-sha256')??''
+      const length=r.headers.get('content-length')
+      if(!r.body||length!==null&&length!==String(size)||!/^[a-f0-9]{64}$/.test(digest)||
+        r.headers.has('content-range')||r.headers.has('content-encoding'))throw Error('备用通道文件头无效')
+      const data=new Uint8Array(size),reader=r.body.getReader()
+      let pos=0,last=0
+      try{
+        for(;;){
+          signal.throwIfAborted()
+          const {done,value}=await reader.read()
+          if(done)break
+          if(value.length>size-pos)throw Error('备用通道长度不一致')
+          data.set(value,pos);pos+=value.length
+          const now=performance.now()
+          if(now-last>=160){progress?.(Math.max(0,Math.min(pos-40,size-41)));last=now}
+        }
+      }finally{await reader.cancel().catch(()=>{})}
+      if(pos!==size||await pieceDigest(data)!==digest)throw Error('备用通道校验失败，未保存')
+      signal.throwIfAborted()
+      return data
+    },22000)
+  }
+  request(id:string,index:number,size:number,put?:Uint8Array,progress?:(bytes:number)=>void,small?:SmallFile){
     if(!validId(id)||!Number.isSafeInteger(index)||index<0||!Number.isSafeInteger(size)||size<40||size>chunkSize+40||put&&size!==put.length)
       throw Error('请求分块参数无效')
     const path='/transfers/'+id+'/chunks/'+index
@@ -212,22 +288,29 @@ export class Archive {
           return box
         },90000)
       }
+      const eligible=!!small&&index===0&&small.size>0&&small.size<=this.api.smallFileLimit&&size===small.size+40
       const transfer=async()=>{
-        const dc=await this.channel(signal)
+        const dc=await this.connect(signal,eligible)
         signal.throwIfAborted()
         progress?.(0)
-        return this.exchange(dc,path,size,sha,put,progress)
+        return this.exchange(dc,path,size,sha,put,progress,eligible?14000:90000)
       }
       const cancelled=new Promise<never>((_,reject)=>{
         signal.addEventListener('abort',()=>reject(new DOMException('已暂停','AbortError')),{once:true})
       })
       try{return await Promise.race([transfer(),cancelled])}
-      catch(e){this.close();throw e}
+      catch(e){
+        this.close()
+        signal.throwIfAborted()
+        if(!eligible||!(e instanceof ChannelUnavailable)||!this.api.smallFileLimit)throw e
+        small!.onStart()
+        return this.smallFile(id,size,signal,sha,put,progress)
+      }
     }).finally(()=>{this.active=undefined})
     this.chain=work.then(()=>{},()=>{})
     return work
   }
-  private exchange(dc:RTCDataChannel,path:string,size:number,sha:string,put?:Uint8Array,progress?:(bytes:number)=>void){
+  private exchange(dc:RTCDataChannel,path:string,size:number,sha:string,put?:Uint8Array,progress?:(bytes:number)=>void,idle=90000){
     return new Promise<Uint8Array>((resolve,reject)=>{
       let pos=0,offset=0,hash='',finished=false
       const data=new Uint8Array(put?0:size)
@@ -239,13 +322,13 @@ export class Archive {
         if(error)reject(error)
         else resolve(data)
       }
-      const fault=()=>quit(Error('PaCore 直连已中断，请续传'))
-      let timer=setTimeout(fault,90000),last=performance.now()
+      const fault=()=>quit(new ChannelUnavailable('PaCore 直连已中断，请续传'))
+      let timer=setTimeout(fault,idle),last=performance.now()
       const moving=(bytes:number)=>{
         const now=performance.now()
         if(now-last<200)return
         last=now
-        clearTimeout(timer);timer=setTimeout(fault,90000)
+        clearTimeout(timer);timer=setTimeout(fault,idle)
         // Local buffering is not an ACK. Leave the final byte unconfirmed
         // until the authenticated PUT result or verified download arrives.
         progress?.(Math.max(0,Math.min(bytes,size-41)))

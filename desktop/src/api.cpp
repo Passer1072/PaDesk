@@ -223,10 +223,31 @@ void Api::fetchChunk(const QByteArray &method, const QString &path, const QByteA
     }
     request(origin, method, path, body, sha, true, std::move(done));
 }
+void Api::fallbackFile(const QString &id, qint64 size, const QByteArray &body,
+                       const QByteArray &sha, Callback done) {
+    const bool put = !body.isEmpty();
+    if (!m_archiveAllowed || m_token.isEmpty() || !isId(id) || size <= 0 || size > 2000000 ||
+        (put ? body.size() != size + 40 || sha != sha256(body).toHex() : !sha.isEmpty())) {
+        done({400, {}, {}, QStringLiteral("备用通道请求无效。"), {}});
+        return;
+    }
+    request(m_origin, put ? "PUT" : "GET", "/transfers/" + id + "/fallback", body, sha, true,
+            [size, put, done=std::move(done)](Response r) {
+        if (r.ok() && (put ? !r.json["ok"].toBool() : r.data.size() != size + 40 ||
+                       r.sha.size() != 64 || r.sha != sha256(r.data).toHex()))
+            r.error = QStringLiteral("备用通道响应校验失败。");
+        done(std::move(r));
+    });
+}
 void Api::request(const QUrl &origin, const QByteArray &method, const QString &path,
                   const QByteArray &body, const QByteArray &sha, bool binary, Callback done, bool probe) {
+    static const QRegularExpression smallRoute(QStringLiteral("\\A/transfers/([0-9a-f-]{36})/fallback\\z"));
+    const bool small = binary && isId(smallRoute.match(path).captured(1)) &&
+        ((method == "PUT" && body.size() > 40 && body.size() <= 2000040 && sha.size() == 64) ||
+         (method == "GET" && body.isEmpty() && sha.isEmpty()));
     if (origin.isEmpty() || !path.startsWith('/') || path.contains("..") || path.startsWith("//") ||
-        (isLan(origin) && !pinConfigured()) || (rtcArchive(origin) && (binary || path.contains("/chunks/")))) {
+        (isLan(origin) && !pinConfigured()) || (!small && path.contains("/fallback")) ||
+        (rtcArchive(origin) && ((binary && !small) || path.contains("/chunks/")))) {
         done({403, {}, {}, QStringLiteral("入口地址或内网证书指纹未配置。"), {}});
         return;
     }
@@ -277,7 +298,7 @@ void Api::request(const QUrl &origin, const QByteArray &method, const QString &p
             reply->ignoreSslErrors(errors);
         });
     }
-    const qsizetype limit = probe ? 1024 : binary ? maxChunk : maxJson;
+    const qsizetype limit = probe ? 1024 : small ? 2000040 : binary ? maxChunk : maxJson;
     reply->setReadBufferSize(512 * 1024);
     auto buffer = std::make_shared<QByteArray>();
     connect(reply, &QNetworkReply::readyRead, reply, [reply, buffer, limit] {

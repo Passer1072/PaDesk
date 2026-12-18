@@ -11,6 +11,7 @@ FocusScope {
     readonly property var current: desk.selectedDevice || ({})
     readonly property string currentTag: Theme.peerTag(current, desk.devices)
     readonly property string peerId: desk.selectedDeviceId
+    property string expandedFriendId: ""
     readonly property bool activePeer: !!peerId && current.id === peerId
     readonly property bool low: height < 425
     readonly property bool narrow: width <= 640
@@ -33,10 +34,26 @@ FocusScope {
     }
 
     function switchTo(id) {
-        if (!id || id === peerId) return
+        const device = desk.devices.find(d => d.id === id && !d.pending)
+        if (!device) return
+        expandedFriendId = device.mine ? "" : device.ownerId || device.id
+        if (id === peerId) {
+            // The current chat may have been an automatic startup fallback.
+            if (!device.mine) desk.selectDevice(id)
+            return
+        }
         session.release()
         if (stage.activePeer) chat.remember()
         desk.selectDevice(id)
+    }
+    function toggleFriend(group) {
+        if (expandedFriendId === group.id && group.ids.includes(peerId)) {
+            expandedFriendId = ""
+            return
+        }
+        const id = group.ownerId ? desk.friendDestination(group.ownerId, group.ids) : group.ids[0]
+        if (!id || !group.ids.includes(id)) return
+        switchTo(id)
     }
     function goToMessage(id) {
         fileSheet.close()
@@ -50,6 +67,8 @@ FocusScope {
     function details(d) { session.release(); detail.showFor(d) }
     function transfers() { session.release(); tasks.open() }
     function drivePanel(message = "") { session.release(); cloud.showDrive(message) }
+    function storagePanel() { session.release(); cloud.storage.open() }
+    function securityPanel() { session.release(); detail.security.open() }
     function sendDriveTo(ids) { session.release(); chooser.showFor(null, ids) }
     function searchInChat() {
         session.release()
@@ -89,6 +108,10 @@ FocusScope {
 
     Connections {
         target: desk
+        function onDevicesChanged() {
+            if (stage.expandedFriendId && !desk.devices.some(d => !d.mine && !d.pending
+                    && (d.ownerId || d.id) === stage.expandedFriendId)) stage.expandedFriendId = ""
+        }
         function onNotice(text) { stage.alert(text) }
         function onQuotaAlert(text) { stage.drivePanel(text) }
     }
@@ -208,7 +231,7 @@ FocusScope {
                     font.weight: Font.DemiBold
                 }
                 Rectangle {
-                    visible: desk.pendingDevices.length > 0
+                    visible: desk.pendingDevices.length > 0 || (desk.owner && !!desk.recoveries?.length)
                     width: 11; height: 11; radius: 6; border.width: 2; border.color: Theme.panel
                     color: Theme.warning
                     anchors.right: parent.right; anchors.top: parent.top

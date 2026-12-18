@@ -8,6 +8,7 @@ import "theme"
 Sheet {
     id: drive
     objectName: "driveSheet"
+    property StorageSheet storage: StorageSheet {}
     required property var host
     property int category: 0
     property var selectedIds: []
@@ -45,8 +46,45 @@ Sheet {
         : desk.quotaWarning ? "可用空间不足 10%" : desk.driveStatus || "")
     preferredWidth: 846
     inset: tiny ? 12 : 20
-    title: "私人云盘"
+    title: shortPanel && desk.historySync && width < 336 ? "云盘" : "私人云盘"
+    // Keep the same controls reachable without spending a full file row on
+    // chat usage when the list must fit below a short window's toolbars.
+    headingTools: Loader {
+        active: drive.shortPanel && !!desk.historySync
+        width: active ? Math.min(231,drive.width - (drive.width < 336 ? 141 : 168)) : 0
+        sourceComponent: drive.historySummary
+    }
+    property Component historySummary: Component {
+        RowLayout {
+            id: summary
+            readonly property bool tight: drive.shortPanel && width < 193
+            spacing: tight ? 2 : 6
+            Rectangle { visible: summary.width >= 164; implicitWidth: 7; implicitHeight: 7; radius: 4; color: Theme.good }
+            Ink {
+                objectName: "historyUsage"
+                text: "聊天记录 " + desk.historyText
+                Layout.minimumWidth: 0
+                font.pixelSize: 12; color: Theme.fg
+            }
+            HelpButton {
+                objectName: "historyUsageHelp"
+                subject: "聊天记录"
+                extent: drive.shortPanel ? 22 : 24
+                explanation: "加密聊天记录在本账号已批准的设备间同步。附件单独计入文件占用，清理文件不会删除聊天记录。"
+            }
+            Item { Layout.fillWidth: true }
+            ActionButton {
+                objectName: "openStorage"
+                text: summary.tight ? "管理" : "存储管理"; kind: "soft"
+                hint: "存储管理"
+                extent: drive.shortPanel ? 28 : 33
+                horizontalPadding: summary.tight ? 5 : 9
+                onClicked: drive.storage.open()
+            }
+        }
+    }
     helpText: "单独上传只放入云盘。聊天附件自动归档，共用容量。列表分批加载，按范围清理会包含未加载的文件。"
+              + (desk.historySync ? "聊天记录已计入已用容量，清理文件会保留聊天记录。" : "")
     function showDrive(warningText = "") {
         notification = warningText
         if (!visible) open()
@@ -120,7 +158,7 @@ Sheet {
     }
     function showCleanup(count, bytesText, scope) {
         const labels = {
-            all: "本账号的整个云盘，含独立上传、会话归档与未完成上传",
+            all: "本账号的全部云盘文件，含独立上传、会话归档与未完成上传。" + (desk.historySync ? "聊天记录保留。" : ""),
             drive: "本账号的全部独立上传，含未完成上传",
             chat: "仅清理聊天附件，单独上传的文件保留。\n范围包含本账号所有会话及其中未完成的上传。",
             uploads: "本账号的全部未完成上传",
@@ -139,7 +177,7 @@ Sheet {
             : scope === "drive" || scope === "selection" ? "这些文件将无法从云盘再次下载。" : "受影响的聊天附件将无法再次下载。"
         const details = labels[scope] + item + "\n" + count + " 项 · " + bytesText
               + "\n\n永久删除，无法撤销。" + risk + "接收方和本机已保存的文件不受影响。"
-        cleanupConfirm.ask(scope === "all" ? "永久清空云盘？" : "永久删除这些项目？", details,
+        cleanupConfirm.ask(scope === "all" ? "永久清空云盘文件？" : "永久删除这些项目？", details,
                            scope === "all" ? "永久清空" : "永久删除", () => {
                                selectedIds = []
                                previewName = ""
@@ -154,6 +192,7 @@ Sheet {
         desk.refreshDrive()
     }
     onClosed: {
+        storage.close()
         desk.closeDrive()
         selectedIds = []
         notification = ""
@@ -266,10 +305,21 @@ Sheet {
             progress: desk.quotaBytes ? desk.usedBytes / desk.quotaBytes : 0
             ink: desk.quotaExceeded ? Theme.bad : desk.quotaWarning ? Theme.warning : Theme.accent
             Rectangle {
+                visible: desk.historySync && desk.historyBytes > 0
+                width: desk.quotaBytes ? Math.min(parent.width, desk.historyBytes * parent.width / desk.quotaBytes) : 0
+                color: Theme.good; radius: 3; height: parent.height
+            }
+            Rectangle {
                 x: Math.min(parent.width, used.progress * parent.width)
                 width: Math.max(0, Math.min(parent.width - x, desk.quotaBytes ? desk.reservedBytes * parent.width / desk.quotaBytes : 0))
                 color: Theme.warning; radius: 3; height: parent.height
             }
+        }
+        Loader {
+            active: !drive.shortPanel && !!desk.historySync
+            visible: active
+            width: parent.width
+            sourceComponent: drive.historySummary
         }
         Ink {
             visible: !drive.shortPanel && (drive.tiny || (drive.compact && desk.reservedBytes > 0))
@@ -489,7 +539,7 @@ Sheet {
             Divider { width: parent.width }
             OptionRow {
                 objectName: "cleanupEverything"
-                text: "清空整个云盘"; glyph: "trash"; destructive: true; navigate: true
+                text: "清空全部云盘文件"; glyph: "trash"; destructive: true; navigate: true
                 width: parent.width
                 onClicked: drive.previewScope("all")
             }

@@ -62,10 +62,15 @@ void Desk::loadLibrary(bool older) {
         emit libraryChanged();
         if (!r.ok()) { if (visible) fail(r.error); return; }
         if (r.json["user"].toObject()["id"] != m_accountId) return fail(QStringLiteral("云盘账号不匹配。"));
-        const auto account = r.json["user"].toObject();
+        auto account = r.json["user"].toObject();
+        for (const auto *key : {"history_sync", "chat_bytes", "chat_count", "chat_paused", "history_revision",
+                "file_quota_bytes", "file_used_bytes", "reserved_bytes", "chat_quota_bytes", "chat_default_bytes",
+                "chat_custom", "chat_attachment_bytes", "standalone_bytes"})
+            if (r.json.contains(key)) account[key] = r.json[key];
         const qint64 previousFree = availableBytes();
         m_reservedBytes = r.json["reserved_bytes"].toInteger();
-        const auto nextFree = account["quota_bytes"].toInteger() - account["used_bytes"].toInteger() - m_reservedBytes;
+        const auto nextFree = account["file_quota_bytes"].toInteger(account["quota_bytes"].toInteger())
+            - account["file_used_bytes"].toInteger(account["used_bytes"].toInteger()) - m_reservedBytes;
         if (nextFree > previousFree) m_quotaExceeded = false;
         updateUser(account);
         if (!visible || !m_driveOpen) return;

@@ -1,10 +1,12 @@
 #include "desk.h"
+#include "startup.h"
 #include <QApplication>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QProcess>
 #include <QQmlApplicationEngine>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlError>
 #include <QSettings>
@@ -55,8 +57,12 @@ struct TestCore {
 };
 } // namespace
 
+#include "transfer_cases.h"
+
 class DesktopTests : public QObject {
     Q_OBJECT
+    enum class Scenario { Desktop, Login, Account, Fallback, Legacy };
+    void runCore(Scenario scenario);
 private slots:
     void initTestCase() {
         QVERIFY(initCrypto());
@@ -238,6 +244,44 @@ private slots:
         QVERIFY(unbase64("QQ").isEmpty());
         QCOMPARE(unbase64("QQ=="), QByteArray("A"));
     }
+    void historyKeys() {
+        const QString owner = "11111111-1111-4111-8111-111111111111", key = "22222222-2222-4222-8222-222222222222";
+        QByteArray raw;
+        for (int n=0;n<32;++n) raw.append(char(n));
+        const auto identity = HistoryKey::derive(owner,key,raw);
+        QCOMPARE(identity.publicKey.toBase64(),QByteArray("JcZAc8SgI2r3CEi6KBX4Zyqxx9AIzkFeXYj50V67uVA="));
+        QVERIFY(HistoryKey::derive(newId(),key,raw).publicKey != identity.publicKey);
+        const auto epoch = epochSecret(raw,owner,key,QString::fromLatin1(raw.toBase64()));
+        QCOMPARE(epoch.size(),32);
+        QVERIFY(raw != epoch);
+        const auto from = newId(), to = newId(), id = newId();
+        const auto author = Identity::create();
+        QJsonObject msg{{"v",1},{"id",id},{"from",from},{"to",to},{"kind","text"},{"text","hello"}};
+        const auto body = author.seal({{"v",1},{"kind","chat-history"},{"owner",owner},{"key_id",key},
+                                      {"author",from},{"message",msg}},identity.publicKey);
+        QVERIFY(body);
+        QJsonObject meta{{"key_id",key},{"author",from},{"from",from},{"to",to},
+                         {"public_key",QString::fromLatin1(author.publicKey.toBase64())}};
+        QJsonObject wire{{"id",id},{"body",QString::fromLatin1(body.value)},{"history",meta}};
+        QCOMPARE(identity.open(wire,author.publicKey,owner,key).value,msg);
+        QVERIFY(!identity.open(wire,author.publicKey,newId(),key));
+        QVERIFY(!identity.open(wire,author.publicKey,owner,newId()));
+        QVERIFY(!identity.open(wire,Identity::create().publicKey,owner,key));
+        wire["id"]=newId();
+        QVERIFY(!identity.open(wire,author.publicKey,owner,key));
+        wire["id"]=id;
+        meta["to"]=newId(); wire["history"]=meta;
+        QVERIFY(!identity.open(wire,author.publicKey,owner,key));
+        const auto recipient = Identity::create();
+        QJsonObject route{{"from",from},{"to",to},{"id",id},{"kind","history"}};
+        auto signal = route;
+        signal["v"]=1; signal["sid"]=newId(); signal["t"]="offer"; signal["at"]=QDateTime::currentSecsSinceEpoch();
+        route["payload"]=QString::fromLatin1(author.seal(signal,recipient.publicKey).value);
+        QVERIFY(recipient.openFileSignal(route,author.publicKey));
+        signal["tid"]=newId();
+        route["payload"]=QString::fromLatin1(author.seal(signal,recipient.publicKey).value);
+        QVERIFY(!recipient.openFileSignal(route,author.publicKey));
+    }
     void localProtection() {
         QTemporaryDir dir(temporaryName());
         QVERIFY(dir.isValid());
@@ -268,6 +312,44 @@ private slots:
         QVERIFY(store.open(dir.path(), key).isEmpty());
         QVERIFY(store.erase("message", id));
         QVERIFY(store.get("message", id).isEmpty());
+    }
+    void loginOptions() {
+        QTemporaryDir dir(temporaryName());
+        QVERIFY(dir.isValid());
+        Desk desk(dir.path());
+        QVERIFY(!desk.rememberMe() && !desk.autoLogin() && !desk.startOnBoot());
+        QVERIFY(!desk.restoringLogin() && !desk.hasSavedLogin("https://test.invalid", "fixture"));
+        const auto binding = randomBytes(32);
+        SavedLogin value{Identity::create(), randomBytes(32).toHex(), newId(), newId(),
+                         QDateTime::currentSecsSinceEpoch() + 3600, true};
+#ifdef Q_OS_WIN
+        QVERIFY(desk.loginOptionsAvailable());
+        desk.setAutoLogin(true);
+        QVERIFY(desk.rememberMe() && desk.autoLogin());
+        desk.setStartOnBoot(true);
+        QVERIFY(desk.startOnBoot() && !Startup::enabled(dir.path()));
+        desk.setRememberMe(false);
+        QVERIFY(!desk.rememberMe() && !desk.autoLogin() && desk.startOnBoot());
+        desk.setRememberMe(true);
+        QVERIFY(desk.rememberMe() && !desk.autoLogin());
+        QVERIFY(!QFileInfo::exists(dir.filePath("login.bin")));
+        auto packet = value.seal(binding);
+        QVERIFY(!packet.isEmpty() && !packet.contains(value.token));
+        QVERIFY(!packet.contains(value.identity.privateKey) && !packet.contains(value.identity.storageKey));
+        const auto saved = SavedLogin::open(packet, binding);
+        QVERIFY(saved.valid() && saved.automatic && saved.token == value.token &&
+                saved.identity.publicKey == value.identity.publicKey && saved.identity.storageKey == value.identity.storageKey);
+        QVERIFY(!SavedLogin::open(packet, randomBytes(32)).valid());
+        packet[packet.size() / 2] ^= 1;
+        QVERIFY(!SavedLogin::open(packet, binding).valid());
+        value.expiresAt = QDateTime::currentSecsSinceEpoch() - 1;
+        QVERIFY(value.seal(binding).isEmpty());
+#else
+        QVERIFY(!desk.loginOptionsAvailable());
+        desk.setAutoLogin(true);
+        QVERIFY(!desk.autoLogin() && !desk.rememberMe());
+        QVERIFY(value.seal(binding).isEmpty());
+#endif
     }
     void decimalSizeLabels() {
         QCOMPARE(Files::prettySize(0), QStringLiteral("0 B"));
@@ -432,10 +514,51 @@ private slots:
         QTest::qWait(120);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
     }
-    void isolatedPaCore();
+    void qmlStorage() {
+        QTemporaryDir dir(temporaryName());
+        QVERIFY(dir.isValid());
+        Desk desk(dir.path());
+        QStringList warnings;
+        QQmlApplicationEngine engine;
+        connect(&engine,&QQmlEngine::warnings,this,[&warnings](const QList<QQmlError> &list) {
+            for (const auto &error : list) warnings.append(error.toString());
+        });
+        engine.rootContext()->setContextProperty("desk",&desk);
+        QQmlComponent panel(&engine);
+        panel.setData(R"QML(import QtQuick
+import QtQuick.Controls.Basic
+ApplicationWindow {
+    width: 340; height: 320; visible: true
+    StorageSheet { id: storage }
+    SecuritySheet { id: security }
+    function local() { storage.open() }
+    function cloud() { storage.cloud = true }
+    function list() { storage.records.open() }
+    function account() { storage.records.close(); storage.close(); security.open() }
+})QML",QUrl("qrc:/qml/StorageTest.qml"));
+        std::unique_ptr<QObject> window(panel.create());
+        QVERIFY2(window,qPrintable(panel.errorString()));
+        for (const auto *method : {"local","cloud","list","account"}) {
+            QVERIFY(QMetaObject::invokeMethod(window.get(),method));
+            QTest::qWait(40);
+            for (const auto size : {QSize(312,260),QSize(390,582),QSize(1060,736)}) {
+                window->setProperty("width",size.width());
+                window->setProperty("height",size.height());
+                QTest::qWait(25);
+            }
+        }
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
+    }
+    void isolatedPaCore() { runCore(Scenario::Desktop); }
+    void smallFileFallback() { runCore(Scenario::Fallback); }
+    void accountRecovery() { runCore(Scenario::Account); }
+    void legacyAccountUpgrade() { runCore(Scenario::Legacy); }
+#ifdef Q_OS_WIN
+    void savedLogin() { runCore(Scenario::Login); }
+#endif
 };
 
-void DesktopTests::isolatedPaCore() {
+void DesktopTests::runCore(Scenario scenario) {
     const auto executable = qEnvironmentVariable("PADESK_TEST_CORE");
     if (executable.isEmpty()) QSKIP("Set PADESK_TEST_CORE to an isolated PaCore executable for E2E tests.");
     QVERIFY(QFileInfo(executable).isFile());
@@ -457,6 +580,7 @@ void DesktopTests::isolatedPaCore() {
     environment.insert("PACORE_DATA_DIR", dir.filePath("state"));
     environment.insert("PACORE_BOOTSTRAP_CODE", bootstrap);
     environment.insert("PACORE_FLOOR_BYTES", "1048576");
+    if (scenario==Scenario::Legacy) environment.insert("PACORE_LOCAL_LEGACY_FIXTURE","1");
     core.child.setProcessEnvironment(environment);
     core.child.setWorkingDirectory(dir.path());
     core.child.setStandardErrorFile(QProcess::nullDevice());
@@ -472,6 +596,188 @@ void DesktopTests::isolatedPaCore() {
     QTRY_VERIFY_WITH_TIMEOUT(available(), 10000);
     socket.abort();
 
+    if (scenario==Scenario::Legacy) {
+        // A one-off, loopback-only 0.2.7 fixture. This account has never
+        // established an OPAQUE record before Desk logs in.
+        const auto base=dir.filePath("previous");
+        const QString user="old_user";
+        const auto root=QDir(base).filePath("profiles/"+sha256(origin.toUtf8()+"\n"+user.toUtf8()).toHex());
+        QVERIFY(QDir().mkpath(root));
+        const auto path=QDir(root).filePath("device.bin");
+        auto local=unlockProfile(path,password.toUtf8());
+        QVERIFY(local);
+        QVERIFY(saveProfile(path,local.value.wrapped).isEmpty());
+        Api fixture;
+        fixture.setServer(origin);
+        QList<Response> replies;
+        auto done=[&](Response r){ replies.append(std::move(r)); };
+        const auto pub=QString::fromLatin1(local.value.identity.publicKey.toBase64());
+        fixture.post("/auth/challenge",{{"public_key",pub}},done);
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(),1,8000);
+        const auto challenge=replies.takeFirst().json;
+        if (challenge["opaque"].toInt()!=1) QSKIP("Needs an OPAQUE-capable test core");
+        QVERIFY(challenge["required"]==false);
+        auto proof=local.value.identity.prove(unbase64(challenge["box"].toString()));
+        QVERIFY(proof);
+#ifdef Q_OS_WIN
+        const auto platform="windows";
+#else
+        const auto platform="linux";
+#endif
+        fixture.post("/auth/register",{{"username",user},{"code",bootstrap},{"name","old-client"},
+            {"password",password},{"public_key",pub},{"platform",platform},{"challenge_id",challenge["id"]},
+            {"proof",QString::fromLatin1(proof.value.toBase64())}},done);
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(),1,8000);
+        const auto id=replies.takeFirst().json["device"].toObject()["id"].toString();
+        QVERIFY(isId(id));
+        fixture.post("/auth/opaque/options",{{"username",user}},done);
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(),1,8000);
+        QVERIFY(replies.takeFirst().json["legacy_salt"].isString());
+        Desk upgraded(base);
+        RemoteHarness::install(upgraded.remote());
+        upgraded.login(origin,user,password,"old-client");
+        QTRY_VERIFY_WITH_TIMEOUT(upgraded.authenticated() && upgraded.driveReady(),15000);
+        QCOMPARE(upgraded.deviceId(),id);
+        QVERIFY(upgraded.canRecover());
+        fixture.post("/auth/opaque/options",{{"username",user}},done);
+        QTRY_COMPARE_WITH_TIMEOUT(replies.size(),1,8000);
+        QVERIFY(replies.takeFirst().json["legacy_salt"].isNull());
+        upgraded.logout();
+        upgraded.login(origin,user,password,"old-client");
+        QTRY_VERIFY_WITH_TIMEOUT(upgraded.authenticated() && upgraded.driveReady(),12000);
+        QCOMPARE(upgraded.deviceId(),id);
+        return;
+    }
+
+    if (scenario==Scenario::Login) {
+        const auto base = dir.filePath("test-pc");
+        const auto packet = QDir(base).filePath("login.bin"), ini = QDir(base).filePath("client.ini");
+        const QString account = "login_demo";
+        Desk owner(dir.filePath("owner"));
+        RemoteHarness::install(owner.remote());
+        owner.setAutoLogin(true);
+        owner.setStartOnBoot(true);
+        owner.registerAccount(origin, account, password, "primary", bootstrap);
+        QTRY_VERIFY_WITH_TIMEOUT(owner.authenticated(), 10000);
+        QVERIFY(!owner.rememberMe() && !owner.autoLogin() && !owner.startOnBoot());
+        QVERIFY(!QFileInfo::exists(dir.filePath("owner/login.bin")));
+        QString deviceId;
+        {
+            Desk pc(base);
+            RemoteHarness::install(pc.remote());
+            pc.setAutoLogin(true);
+            pc.setStartOnBoot(true);
+            pc.login(origin, account, password, "test-pc");
+            QTRY_VERIFY_WITH_TIMEOUT(pc.pendingApproval(), 10000);
+            QVERIFY(!QFileInfo::exists(packet) && !Startup::enabled(base) && !readBytes(ini).contains(account.toUtf8()));
+            deviceId = pc.deviceId();
+            owner.refresh();
+            QTRY_COMPARE_WITH_TIMEOUT(owner.pendingDevices().size(), 1, 10000);
+            owner.approveDevice(deviceId);
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 12000);
+            QVERIFY(pc.hasSavedLogin(origin, account) && Startup::enabled(base));
+            QVERIFY(!readBytes(packet).isEmpty() && !readBytes(packet).contains(password.toUtf8()));
+            QVERIFY(!readBytes(ini).contains(password.toUtf8()));
+        }
+        {
+            Desk pc(base);
+            RemoteHarness::install(pc.remote());
+            QVERIFY(pc.rememberMe() && pc.autoLogin() && pc.startOnBoot());
+            pc.setStartOnBoot(false);
+            QVERIFY(!pc.startOnBoot() && !Startup::enabled(base));
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 10000);
+            QVERIFY(pc.deviceId() == deviceId && !pc.restoringLogin());
+        }
+        {
+            Desk pc(base);
+            RemoteHarness::install(pc.remote());
+            pc.setAutoLogin(false);
+            QVERIFY(pc.rememberMe() && !pc.autoLogin());
+            const auto snapshot = readBytes(packet);
+            QVERIFY(!pc.hasSavedLogin("http://127.0.0.1:1", account));
+            QVERIFY(!pc.hasSavedLogin(origin, "someone_else"));
+            pc.loginTargetChanged(origin, "someone_else");
+            QVERIFY(!pc.rememberMe() && !pc.autoLogin());
+            pc.loginTargetChanged(origin, account);
+            QVERIFY(pc.hasSavedLogin(origin, account) && !pc.autoLogin());
+            pc.login(origin, account, QString::fromLatin1(randomBytes(32).toHex()), "test-pc");
+            QTRY_VERIFY_WITH_TIMEOUT(!pc.busy(), 10000);
+            QVERIFY(!pc.authenticated() && !pc.errorText().isEmpty() && readBytes(packet) == snapshot);
+            pc.login(origin, account, {}, "test-pc");
+            QVERIFY(pc.restoringLogin());
+            pc.cancelLogin();
+            QTest::qWait(150);
+            QVERIFY(!pc.restoringLogin() && !pc.authenticated() && !pc.busy());
+            QVERIFY(pc.hasSavedLogin(origin, account) && readBytes(packet) == snapshot);
+        }
+        {
+            Desk pc(base);
+            RemoteHarness::install(pc.remote());
+            QVERIFY(pc.rememberMe() && !pc.autoLogin());
+            pc.login(origin, account, {}, "test-pc");
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 10000);
+            QVERIFY(pc.deviceId() == deviceId);
+            pc.logout();
+            QVERIFY(!pc.rememberMe() && !pc.autoLogin() && !QFileInfo::exists(packet));
+            QVERIFY(!readBytes(ini).contains(account.toUtf8()));
+            pc.setRememberMe(true);
+            pc.login(origin, account, password, "test-pc");
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 10000);
+            QVERIFY(pc.deviceId() == deviceId && pc.hasSavedLogin(origin, account));
+        }
+        {
+            Desk pc(base);
+            RemoteHarness::install(pc.remote());
+            pc.setRememberMe(false);
+            QVERIFY(!QFileInfo::exists(packet) && !pc.hasSavedLogin(origin, account));
+            pc.setAutoLogin(true);
+            pc.login(origin, account, password, "test-pc");
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 10000);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(owner.devices().size() == 1, 10000);
+        owner.revokeDevice(deviceId);
+        QTRY_VERIFY_WITH_TIMEOUT(owner.devices().isEmpty(), 10000);
+        Desk revoked(base);
+        RemoteHarness::install(revoked.remote());
+        QTRY_VERIFY_WITH_TIMEOUT(!revoked.hasSavedLogin(origin, account), 10000);
+        QVERIFY(!revoked.authenticated() && !revoked.busy() && !QFileInfo::exists(packet));
+        owner.logout();
+        const auto primary = dir.filePath("owner");
+        {
+            Desk pc(primary);
+            RemoteHarness::install(pc.remote());
+            pc.setAutoLogin(true);
+            pc.login(origin, account, password, "primary");
+            QTRY_VERIFY_WITH_TIMEOUT(pc.authenticated(), 10000);
+            QVERIFY(pc.hasSavedLogin(origin, account));
+        }
+        const auto profile = sha256(origin.toUtf8() + "\n" + account.toUtf8()).toHex();
+        const auto key = QDir(primary).filePath("profiles/" + QString::fromLatin1(profile) + "/device.bin");
+        const auto original = readBytes(key);
+        QVERIFY(!original.isEmpty() && writeBytes(key, randomBytes(192)));
+        {
+            Desk changed(primary);
+            RemoteHarness::install(changed.remote());
+            QVERIFY(!changed.rememberMe() && !changed.autoLogin() && !changed.hasSavedLogin(origin, account));
+        }
+        QVERIFY(writeBytes(key, original));
+        core.child.kill();
+        QVERIFY(core.child.waitForFinished(5000));
+        Desk offline(primary);
+        RemoteHarness::install(offline.remote());
+        int attempts = 0;
+        connect(&offline, &Desk::loginOptionsChanged, &offline, [&] {
+            if (offline.restoringLogin()) ++attempts;
+        });
+        QTRY_COMPARE_WITH_TIMEOUT(attempts, 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!offline.busy() && !offline.restoringLogin(), 12000);
+        QTest::qWait(2200);
+        QVERIFY(attempts == 1 && !offline.authenticated() && offline.hasSavedLogin(origin, account));
+        offline.setAutoLogin(false);
+        QVERIFY(offline.rememberMe() && !offline.autoLogin());
+        return;
+    }
+
     Desk alice(dir.filePath("alice")), tablet(dir.filePath("tablet")), friendPc(dir.filePath("other"));
     // Replace any native capture and input implementation before either account is created.
     auto virtualHost = RemoteHarness::install(tablet.remote());
@@ -482,6 +788,11 @@ void DesktopTests::isolatedPaCore() {
     QVERIFY(alice.owner());
     const auto originalId = alice.deviceId();
     QCOMPARE(alice.serverUrl(), origin);
+    if (scenario==Scenario::Fallback) {
+        QTRY_VERIFY_WITH_TIMEOUT(alice.driveReady(),12000);
+        TransferHarness::fallback(alice,dir);
+        return;
+    }
     tablet.login(origin, "owner_demo", password, "trusted-b");
     QTRY_VERIFY_WITH_TIMEOUT(tablet.pendingApproval(), 10000);
     QVERIFY(!tablet.authenticated());
@@ -495,6 +806,85 @@ void DesktopTests::isolatedPaCore() {
     QTRY_COMPARE_WITH_TIMEOUT(tablet.devices().size(), 1, 10000);
     alice.selectDevice(tablet.deviceId());
     tablet.selectDevice(alice.deviceId());
+    if (scenario==Scenario::Account) {
+        if (!alice.canRecover()) QSKIP("Needs an OPAQUE-capable isolated PaCore");
+        QTRY_VERIFY_WITH_TIMEOUT(alice.driveReady() && tablet.driveReady(),12000);
+        const auto original = tablet.deviceId();
+        alice.logoutDevice(original);
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.authenticated(),12000);
+        QCOMPARE(alice.devices().size(),1);
+        tablet.login(origin,"owner_demo",password,"trusted-b");
+        QTRY_VERIFY_WITH_TIMEOUT(tablet.authenticated() && tablet.driveReady(),12000);
+        QCOMPARE(tablet.deviceId(),original);
+        const auto next = QString::fromLatin1(randomBytes(24).toHex());
+        QSignalSpy changed(&alice,&Desk::passwordChanged);
+        alice.changePassword("wrong-password-local",next);
+        QTRY_VERIFY_WITH_TIMEOUT(!alice.busy(),8000);
+        QVERIFY(changed.isEmpty() && !alice.errorText().isEmpty());
+        alice.changePassword(password,next);
+        QTRY_COMPARE_WITH_TIMEOUT(changed.size(),1,12000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.authenticated(),12000);
+        tablet.login(origin,"owner_demo",next,"trusted-b");
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.busy() && tablet.localLocked(),6000);
+        tablet.loginAfterChange(origin,"owner_demo",next,"trusted-b",password);
+        QTRY_VERIFY_WITH_TIMEOUT(tablet.authenticated() && tablet.driveReady(),12000);
+        QCOMPARE(tablet.deviceId(),original);
+        const auto standalone = dir.filePath("rotate.dat");
+        const auto sample = randomBytes(31000);
+        QVERIFY(writeBytes(standalone,sample));
+        tablet.uploadLibraryUrls({QUrl::fromLocalFile(standalone)});
+        QTRY_COMPARE_WITH_TIMEOUT(findRow(tablet.transfers(),"fileName","rotate.dat")["state"].toString(),QString("hosted"),12000);
+        const auto fid=findRow(tablet.transfers(),"fileName","rotate.dat")["id"].toString();
+        alice.revokeDevice(original);
+        QTRY_VERIFY_WITH_TIMEOUT(alice.devices().isEmpty() && !tablet.authenticated(),12000);
+        alice.logout();
+        alice.login(origin,"owner_demo",next,"private-a");
+        QTRY_VERIFY_WITH_TIMEOUT(alice.driveReady(),12000);
+        alice.refreshDrive();
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(alice.library(),"id",fid)["canDownload"].toBool(),12000);
+        alice.downloadLibrary(fid);
+        QTRY_COMPARE_WITH_TIMEOUT(findRow(alice.transfers(),"id",fid)["state"].toString(),QString("saved"),15000);
+        QCOMPARE(readBytes(findRow(alice.transfers(),"id",fid)["localPath"].toString()),sample);
+        QSignalSpy emergency(&alice,&Desk::emergencyCode);
+        alice.createRecoveryCode();
+        QTRY_COMPARE_WITH_TIMEOUT(emergency.size(),1,10000);
+        const auto code = emergency.takeFirst().first().toString();
+        QVERIFY(!code.isEmpty());
+        Desk replacement(dir.filePath("replacement"));
+        RemoteHarness::install(replacement.remote());
+        replacement.login(origin,"owner_demo",next,"recovery-c");
+        QTRY_VERIFY_WITH_TIMEOUT(replacement.pendingApproval(),10000);
+        replacement.requestRecovery(code);
+        QTRY_VERIFY_WITH_TIMEOUT(!replacement.pendingApproval(),10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!alice.authenticated(),10000);
+        replacement.login(origin,"owner_demo",next,"recovery-c");
+        QTRY_VERIFY_WITH_TIMEOUT(replacement.authenticated() && replacement.driveReady(),12000);
+        replacement.refreshDrive();
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(replacement.library(),"id",fid)["canDownload"].toBool(),12000);
+        replacement.downloadLibrary(fid);
+        QTRY_COMPARE_WITH_TIMEOUT(findRow(replacement.transfers(),"id",fid)["state"].toString(),QString("saved"),15000);
+        QCOMPARE(readBytes(findRow(replacement.transfers(),"id",fid)["localPath"].toString()),sample);
+        replacement.createMemberInvite();
+        QTRY_VERIFY_WITH_TIMEOUT(!replacement.inviteCode().isEmpty(),8000);
+        friendPc.registerAccount(origin,"member_demo",password,"old-member",replacement.inviteCode());
+        QTRY_VERIFY_WITH_TIMEOUT(friendPc.driveReady() && !friendPc.owner(),12000);
+        Desk applicant(dir.filePath("applicant"));
+        RemoteHarness::install(applicant.remote());
+        applicant.login(origin,"member_demo",password,"replacement-member");
+        QTRY_VERIFY_WITH_TIMEOUT(applicant.pendingApproval() && !applicant.recoveryState().isEmpty(),12000);
+        applicant.requestRecovery({});
+        QTRY_COMPARE_WITH_TIMEOUT(applicant.recoveryState(),QString("pending"),10000);
+        replacement.refreshRecovery();
+        QTRY_COMPARE_WITH_TIMEOUT(replacement.recoveries().size(),1,8000);
+        const auto claim=replacement.recoveries().first().toMap();
+        QCOMPARE(claim["fingerprint"].toString(),applicant.fingerprint());
+        replacement.decideRecovery(claim["id"].toString(),true);
+        QTRY_VERIFY_WITH_TIMEOUT(!friendPc.authenticated() && !applicant.pendingApproval(),12000);
+        applicant.login(origin,"member_demo",password,"replacement-member");
+        QTRY_VERIFY_WITH_TIMEOUT(applicant.authenticated() && applicant.driveReady(),12000);
+        QVERIFY(!applicant.owner());
+        return;
+    }
 #ifdef PADESK_HAS_RTC
     remoteRoundTrip(alice, tablet, virtualHost);
     if (QTest::currentTestFailed()) return;
@@ -562,14 +952,120 @@ void DesktopTests::isolatedPaCore() {
     alice.createInvite();
     QTRY_COMPARE_WITH_TIMEOUT(alice.inviteKind(), QString("contact"), 10000);
     friendPc.acceptInvite(alice.inviteCode());
-    QTRY_COMPARE_WITH_TIMEOUT(friendPc.devices().size(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(friendPc.devices().size(), 2, 10000);
     QTRY_COMPARE_WITH_TIMEOUT(alice.devices().size(), 2, 12000);
-    QCOMPARE(tablet.devices().size(), 1);
+    QTRY_COMPARE_WITH_TIMEOUT(tablet.devices().size(), 2, 12000);
+    QVERIFY(alice.accountFriends() && tablet.accountFriends() && friendPc.accountFriends());
+    const auto contact = findRow(tablet.devices(), "id", friendPc.deviceId());
+    QVERIFY(contact["accountFriend"].toBool());
+    QVERIFY(!contact["directAllowed"].toBool() && !contact["directRequested"].toBool());
+    QVERIFY(!findRow(alice.devices(), "id", tablet.deviceId())["accountFriend"].toBool());
+    friendPc.selectDevice(alice.deviceId());
     alice.remote()->request(friendPc.deviceId(), true);
     QCOMPARE(alice.remote()->state(), QString("idle"));
     alice.clearError();
     alice.forward(sent["id"].toString(), friendPc.deviceId());
     QTRY_VERIFY_WITH_TIMEOUT(!findRow(friendPc.messages(), "text", QStringLiteral("离线互传与聊天")).isEmpty(), 12000);
+    if (alice.historySync()) {
+        qInfo("Running account-history transport, storage and backup checks");
+        QTRY_VERIFY_WITH_TIMEOUT(friendPc.driveReady() && tablet.driveReady() && alice.driveReady(),12000);
+        alice.selectDevice(friendPc.deviceId());
+        tablet.selectDevice(friendPc.deviceId());
+        const auto forwarded = findRow(friendPc.messages(),"text",QStringLiteral("离线互传与聊天"))["id"].toString();
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(tablet.messages(),"id",forwarded)["mine"].toBool(),12000);
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(tablet.messages(),"id",forwarded)["archived"].toBool(),12000);
+        const QString incoming = "other-device-incoming";
+        friendPc.sendText(incoming);
+        QTRY_VERIFY_WITH_TIMEOUT(!findRow(tablet.messages(),"text",incoming).isEmpty(),12000);
+        const auto received = findRow(tablet.messages(),"text",incoming);
+        QVERIFY(!received["mine"].toBool());
+        const auto reply = received["id"].toString();
+        QVERIFY(isId(reply));
+        QTRY_VERIFY_WITH_TIMEOUT(alice.historyBytes()>0,12000);
+        const auto file = dir.filePath("from-other.dat");
+        const auto payload = randomBytes(3400);
+        QVERIFY(writeBytes(file,payload));
+        friendPc.sendFilesTo({QUrl::fromLocalFile(file)},alice.deviceId());
+        QTRY_VERIFY_WITH_TIMEOUT(!findRow(tablet.messages(),"fileName","from-other.dat").isEmpty(),18000);
+        const auto item = findRow(tablet.messages(),"fileName","from-other.dat");
+        const auto fid = item["transferId"].toString();
+        if (friendPc.transferOffers()) {
+            QTRY_VERIFY_WITH_TIMEOUT(findRow(friendPc.transfers(),"id",fid)["canCloud"].toBool(),5000);
+            QCOMPARE(findRow(friendPc.transfers(),"id",fid)["state"].toString(),QString("waiting"));
+            QVERIFY(findRow(tablet.transfers(),"id",fid).isEmpty());
+            friendPc.sendImmediately(fid);
+            QTRY_COMPARE_WITH_TIMEOUT(findRow(friendPc.transfers(),"id",fid)["state"].toString(),QString("hosted"),12000);
+            QVERIFY(findRow(alice.transfers(),"id",fid).isEmpty());
+        }
+        tablet.download(item["id"].toString());
+        QTRY_COMPARE_WITH_TIMEOUT(findRow(tablet.transfers(),"id",fid)["state"].toString(),QString("saved"),15000);
+        QCOMPARE(readBytes(findRow(tablet.transfers(),"id",fid)["localPath"].toString()),payload);
+        const auto backup = dir.filePath("archive.padesk-backup");
+        tablet.exportBackup(backup);
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.storageBusy() && QFileInfo::exists(backup),10000);
+        const auto data=readBytes(backup);
+        QVERIFY(!data.contains(incoming.toUtf8()) && !data.contains("from-other.dat"));
+        const auto broken = dir.filePath("bad.padesk-backup");
+        QVERIFY(writeBytes(broken,data.left(data.size()-10)));
+        tablet.clearError();
+        tablet.importBackup(broken);
+        QVERIFY(!tablet.errorText().isEmpty());
+        tablet.clearError();
+        tablet.importBackup(backup);
+        QVERIFY2(tablet.errorText().isEmpty(),qPrintable(tablet.errorText()));
+        friendPc.clearError();
+        friendPc.importBackup(backup);
+        QVERIFY(!friendPc.errorText().isEmpty());
+        friendPc.clearError();
+        QSignalSpy confirmation(&tablet,&Desk::storageConfirmation);
+        tablet.previewStorage("cleanup",{reply},0,false);
+        QTRY_COMPARE_WITH_TIMEOUT(confirmation.size(),1,8000);
+        tablet.confirmStorage();
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.storageBusy(),8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!findRow(tablet.messages(),"id",reply)["archived"].toBool(),10000);
+        QCOMPARE(findRow(tablet.messages(),"id",reply)["text"].toString(),incoming);
+        tablet.previewStorage("quota",{},2000000,false);
+        QTRY_COMPARE_WITH_TIMEOUT(confirmation.size(),2,8000);
+        tablet.confirmStorage();
+        QTRY_COMPARE_WITH_TIMEOUT(tablet.storage()["chat_quota_bytes"].toLongLong(),2000000,8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.storageBusy(),8000);
+        tablet.previewStorage("quota",{},0,true);
+        QTRY_COMPARE_WITH_TIMEOUT(confirmation.size(),3,8000);
+        tablet.confirmStorage();
+        QTRY_VERIFY_WITH_TIMEOUT(!tablet.storage()["chat_custom"].toBool(),8000);
+        friendPc.retract(reply);
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(tablet.messages(),"id",reply)["retracted"].toBool(),12000);
+        tablet.importBackup(backup);
+        QVERIFY(findRow(tablet.messages(),"id",reply)["retracted"].toBool());
+        tablet.selectDevice(alice.deviceId());
+#ifdef PADESK_HAS_RTC
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(tablet.devices(),"id",alice.deviceId())["capabilities"].toList().contains("history-direct-v1"),10000);
+        const auto siblingOnly = QStringLiteral("only via sibling ") + QString(38000,QChar('x'));
+        QVERIFY(alice.sendText(siblingOnly));
+        QTRY_VERIFY_WITH_TIMEOUT(findRow(alice.messages(),"text",siblingOnly)["archived"].toBool(),12000);
+        const auto siblingId = findRow(alice.messages(),"text",siblingOnly)["id"].toString();
+        QVERIFY(isId(siblingId));
+        QSignalSpy clean(&alice,&Desk::storageConfirmation);
+        alice.previewStorage("cleanup",{siblingId},0,false);
+        QTRY_COMPARE_WITH_TIMEOUT(clean.size(),1,8000);
+        alice.confirmStorage();
+        QTRY_VERIFY_WITH_TIMEOUT(!alice.storageBusy(),8000);
+        QTRY_VERIFY_WITH_TIMEOUT(!findRow(alice.messages(),"id",siblingId)["archived"].toBool(),10000);
+        tablet.loadStored(false,false,friendPc.deviceId());
+        QVERIFY(findRow(tablet.storedMessages(),"id",siblingId).isEmpty());
+        QSignalSpy signalsToAlice(&alice,&Desk::signalReceived);
+        tablet.selectDevice(friendPc.deviceId());
+        QTRY_VERIFY_WITH_TIMEOUT(!findRow(tablet.messages(),"id",siblingId).isEmpty(),10000);
+        QVERIFY(!signalsToAlice.isEmpty());
+        const auto sibling = findRow(tablet.messages(),"id",siblingId);
+        QVERIFY(!sibling["archived"].toBool());
+        QCOMPARE(sibling["text"].toString(),siblingOnly);
+        tablet.selectDevice(alice.deviceId());
+#endif
+        TransferHarness::drafts(alice,friendPc,tablet,dir);
+        if (QTest::currentTestFailed()) return;
+        alice.selectDevice(tablet.deviceId());
+    }
     alice.retract(sent["id"].toString());
     QTRY_VERIFY_WITH_TIMEOUT(findRow(tablet.messages(), "id", sent["id"].toString())["retracted"].toBool(), 12000);
     QSignalSpy preview(&alice, &Desk::cleanupReady);
@@ -581,10 +1077,13 @@ void DesktopTests::isolatedPaCore() {
     QVERIFY(readBytes(path + "/bytes.bin") == original);
     alice.renameContact(friendPc.accountId(), QStringLiteral("同学"));
     QTRY_COMPARE_WITH_TIMEOUT(findRow(alice.devices(), "id", friendPc.deviceId())["alias"].toString(), QStringLiteral("同学"), 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(findRow(tablet.devices(), "id", friendPc.deviceId())["alias"].toString(), QStringLiteral("同学"), 10000);
     QCOMPARE(findRow(alice.devices(), "id", friendPc.deviceId())["name"].toString(), QString("friend-pc"));
     QCOMPARE(findRow(friendPc.devices(), "id", alice.deviceId())["alias"].toString(), QString());
     alice.removeFriend(friendPc.accountId());
     QTRY_COMPARE_WITH_TIMEOUT(alice.devices().size(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(tablet.devices().size(), 1, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(friendPc.devices().isEmpty(), 10000);
     historyWindow(alice, tablet, origin, password);
     if (QTest::currentTestFailed()) return;
     alice.revokeDevice(tablet.deviceId());

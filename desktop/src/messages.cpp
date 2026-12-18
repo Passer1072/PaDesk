@@ -36,9 +36,17 @@ void Desk::poll() {
             const auto kind = event["type"].toString(), id = event["id"].toString();
             const auto peer = event["peer"].toString();
             if (kind == "device") changed = true;
+            else if (kind == "recovery" && m_owner) refreshRecovery();
+            else if ((kind == "history" && isId(id)) ||
+                     (kind == "history_clear" && id == m_accountId && peer == m_deviceId)) {
+                if (!m_historyEvents.isActive()) m_historyEvents.start(180);
+                if (kind == "history_clear") queueBackfill();
+            }
             else if (kind == "quota" && id == m_deviceId && peer == m_deviceId) quota = true;
+            else if (kind == "offer" && isId(id) && isId(peer)) offerEvent(id, peer);
             else if (kind == "signal" && isId(id)) emit signalReceived(event);
             else if (kind == "message") {
+                queueBackfill();
                 chats = true;
                 if (peer == m_selectedDeviceId && !m_window.contains(id)) newMessages = true;
                 if (!validPeer(peer)) changed = true;
@@ -47,7 +55,7 @@ void Desk::poll() {
 #ifdef PADESK_HAS_RTC
                 if (kind == "retract") m_relay->withdrawn(id);
 #endif
-                if (m_window.contains(id)) {
+                if (m_window.contains(id) || !m_store.get("message", id).isEmpty()) {
                     if (m_fetching.size() < 8) fetchMessage(id);
                     else newMessages = true;
                 }
@@ -59,7 +67,7 @@ void Desk::poll() {
             if (!m_store.put("profile", "event_cursor", {{"cursor", cursor}})) return fail(m_store.lastError());
         }
         if (changed) fetchDevices();
-        if (quota) refreshLibrary();
+        if (quota) { refreshLibrary(); queueBackfill(); }
         if (newMessages) sync();
         if (chats) conversations();
         // Return to Qt before re-arming, including when draining a backlog.
@@ -70,7 +78,7 @@ void Desk::poll() {
 void Desk::fetchMessage(const QString &id) {
     if (!isId(id) || m_fetching.contains(id) || m_fetching.size() >= 8) return;
     m_fetching.insert(id);
-    m_api.get("/messages/" + id, [this, id](Response answer) {
+    m_api.get("/messages/" + id + (m_historyReady ? "?history=1" : ""), [this, id](Response answer) {
         m_fetching.remove(id);
         if (answer.ok() && answer.json["id"] == id && ingest(answer.json))
             if (!m_render.isActive()) m_render.start();
@@ -92,21 +100,166 @@ void Desk::resetHistory() {
     m_thumbnails.clear();
     m_syncPending = m_syncAgain = m_loadingOlderMessages = m_hasMoreMessages = false;
     m_before = 0;
+    m_cloudMore = m_localMore = false;
+    m_firstIndex = true;
+    m_localBefore = 0;
     m_syncLimit = 40;
     if (validPeer(m_selectedDeviceId)) {
-        // Only pending local cards are needed before the server's current window arrives.
-        for (const auto &row : m_store.list("message", m_selectedDeviceId, 40))
-            if (row["seq"].toInteger() == 0) cacheMessage(row);
+        localHistory(false);
+        m_hasMoreMessages = m_localMore;
     }
     renderMessages();
     emit paginationChanged();
     emit messagesChanged();
     if (m_historyStarted) sync();
 }
+bool Desk::localHistory(bool older) {
+    const auto peer = m_selectedDeviceId;
+    const auto page = older ? m_store.earlier(peer, m_localBefore) : m_store.list("message", peer, 41);
+    m_localMore = page.size() > 40;
+    for (qsizetype i = 0; i < page.size() && i < 40; ++i) {
+        const auto &row = page.at(i);
+        const auto id = row["id"].toString();
+        m_localBefore = ordering(row);
+        if (isId(id) && row["peer"] == peer && m_store.get("hidden", id).isEmpty()) cacheMessage(row);
+    }
+    return !page.isEmpty();
+}
+void Desk::syncIndex(bool older) {
+    m_syncPending = true;
+    m_loadingOlderMessages = older;
+    emit paginationChanged();
+    const auto peer = m_selectedDeviceId;
+    const qint64 before = older ? m_before : 0;
+    m_api.get("/history/index?peer=" + peer + "&before=" + QString::number(before) + "&limit=40",
+              [this,peer,before,older,epoch=m_historyEpoch](Response r) {
+        if (epoch != m_historyEpoch || peer != m_selectedDeviceId) return;
+        if (!r.ok() || !m_historyReady) {
+            if (older && m_localMore) localHistory(true);
+            if (r.status > 0 && !r.ok()) fail(r.error);
+            return finishIndex();
+        }
+        const auto page = r.json["messages"].toArray();
+        qint64 last = 0;
+        QJsonArray missing, gaps;
+        QSet<QString> ids;
+        if (!r.json["messages"].isArray() || !r.json["has_more"].isBool() || page.size() > 40) return finishIndex();
+        for (const auto &value : page) {
+            const auto row = value.toObject();
+            const auto id = row["id"].toString();
+            const auto seq = row["seq"].toInteger();
+            const bool mine = row["from"] == m_deviceId;
+            if (seq <= last || (before && seq >= before) || ids.contains(id) || !isId(id) ||
+                (mine ? row["to"] != peer : (row["to"] != m_deviceId || row["from"] != peer))) {
+                fail(QStringLiteral("聊天索引的设备或顺序校验失败。"));
+                return finishIndex();
+            }
+            last = seq;
+            ids.insert(id);
+            if (!m_store.get("hidden", id).isEmpty()) continue;
+            auto cached = m_store.get("message", id);
+            if (row["retracted"].toBool()) {
+                ingest(row);
+                continue;
+            }
+            if (cached["retracted"].toBool()) { cacheMessage(cached); continue; }
+            if (cached["seq"].toInteger() > 0) {
+                if (cached["seq"] != row["seq"] || cached["peer"] != peer || cached["mine"].toBool() != mine ||
+                    cached["transferId"].toString() != row["transfer_id"].toString() ||
+                    (row.contains("original_from") && cached["sender"].isString() && row["original_from"] != cached["sender"]) ||
+                    (row.contains("original_to") && cached["recipient"].isString() && row["original_to"] != cached["recipient"])) continue;
+                auto next = cached;
+                next.remove("unverified");
+                next["archived"] = row["archived"].toBool();
+                next["available"] = row["available"].toBool();
+                const auto offer = row["offer"].toObject();
+                if (offer["id"] == cached["transferId"] && offer["message_id"] == id &&
+                    offer["from"] == cached["sender"] && offer["to"] == cached["recipient"])
+                    next["offerStage"] = offer["stage"];
+                if (row["read_at"].toInteger() > 0) {
+                    next["read"] = true;
+                    next["readAt"] = row["read_at"];
+                }
+                if (next != cached) saveMessage(next);
+                else cacheMessage(cached);
+            } else if (row["available"].toBool()) missing.append(row);
+            else gaps.append(row);
+        }
+        if (older || !m_before || (!page.isEmpty() && page.first().toObject()["seq"].toInteger() < m_before)) {
+            m_before = page.isEmpty() ? 0 : page.first().toObject()["seq"].toInteger();
+            m_cloudMore = !page.isEmpty() && r.json["has_more"].toBool();
+        }
+        if (!gaps.isEmpty()) requestSibling(gaps);
+        fetchMissing(missing, epoch);
+    });
+}
+void Desk::fetchMissing(const QJsonArray &index, quint64 epoch) {
+    if (epoch != m_historyEpoch) return;
+    if (index.isEmpty() || !m_historyReady) return finishIndex();
+    QJsonArray ids;
+    QHash<QString,QJsonObject> expected;
+    for (const auto &v : index) {
+        const auto row = v.toObject();
+        ids.append(row["id"]);
+        expected.insert(row["id"].toString(), row);
+    }
+    m_api.post("/history/fetch", {{"ids", ids}}, [this,expected,epoch](Response r) mutable {
+        if (epoch != m_historyEpoch) return;
+        const auto page = r.json["messages"].toArray();
+        const auto previous = expected.size();
+        if (!r.ok() || page.isEmpty() || page.size() > expected.size()) return finishIndex();
+        for (const auto &v : page) {
+            const auto wire = v.toObject();
+            const auto id = wire["id"].toString();
+            const auto row = expected.take(id);
+            if (row.isEmpty() || row["seq"] != wire["seq"] || row["from"] != wire["from"] ||
+                row["to"] != wire["to"] || (!wire["retracted"].toBool() &&
+                row["transfer_id"].toString() != wire["transfer_id"].toString())) continue;
+            const auto history = wire["history"].toObject();
+            if (!wire["retracted"].toBool() &&
+                ((row.contains("original_from") && row["original_from"] != (history.isEmpty() ? wire["from"] : history["from"])) ||
+                 (row.contains("original_to") && row["original_to"] != (history.isEmpty() ? wire["to"] : history["to"])))) continue;
+            if (!ingest(wire)) fail(m_store.lastError());
+        }
+        QJsonArray rest;
+        if (r.json["has_more"].toBool()) for (const auto &row : std::as_const(expected)) rest.append(row);
+        if (rest.size() >= previous) return finishIndex();
+        fetchMissing(rest, epoch);
+    });
+}
+void Desk::finishIndex() {
+    const bool initial = !m_loadingOlderMessages && m_firstIndex && m_before > 0;
+    m_syncPending = m_loadingOlderMessages = false;
+    if (initial) {
+        m_firstIndex = false;
+        m_window.clear();
+        localHistory(false);
+    } else if (!m_window.isEmpty()) {
+        for (const auto &row : std::as_const(m_window)) {
+            const auto at = ordering(row);
+            if (!m_localBefore || at<m_localBefore) m_localBefore = at;
+        }
+        m_localMore = !m_store.earlier(m_selectedDeviceId,m_localBefore,1).isEmpty();
+    }
+    m_hasMoreMessages = m_localMore || m_cloudMore;
+    renderMessages();
+    renderTransfers();
+    emit paginationChanged();
+    if (m_syncAgain) { m_syncAgain = false; sync(); }
+}
 void Desk::sync(bool older) {
     if (!m_authenticated || !m_historyStarted || !validPeer(m_selectedDeviceId)) return;
     if (m_syncPending) { if (!older) m_syncAgain = true; return; }
-    if (older && (!m_hasMoreMessages || m_before <= 0)) return;
+    if (older && !m_hasMoreMessages) return;
+    if (older && m_localMore && (!m_online || (m_historyReady && !m_cloudMore))) {
+        localHistory(true);
+        m_hasMoreMessages = m_localMore || m_cloudMore;
+        renderMessages(); emit paginationChanged();
+        return;
+    }
+    if (m_historyReady && m_driveReady) return syncIndex(older);
+    if (m_historySync) return;
+    if (older && m_before <= 0) return;
     m_syncPending = true;
     m_loadingOlderMessages = older;
     emit paginationChanged();
@@ -145,7 +298,8 @@ void Desk::sync(bool older) {
             last = seq;
             overlap |= m_window.contains(wire["id"].toString());
         }
-        if (!older && !overlap) {
+        if (!older && (!overlap || m_firstIndex)) {
+            m_firstIndex = false;
             m_window.removeIf([](auto it) { return it.value()["seq"].toInteger() > 0; });
             m_before = 0;
         }
@@ -174,7 +328,7 @@ void Desk::sync(bool older) {
 }
 
 // Message metadata stays small. Keys and potentially large manifests never cross the QML boundary.
-bool Desk::ingest(const QJsonObject &wire) {
+bool Desk::ingest(const QJsonObject &wire, const QJsonObject &verified, bool restore) {
     const auto id = wire["id"].toString(), from = wire["from"].toString(), to = wire["to"].toString();
     const bool mine = from == m_deviceId;
     const auto peer = mine ? to : from;
@@ -186,22 +340,39 @@ bool Desk::ingest(const QJsonObject &wire) {
     if (!previous.isEmpty() && (previous["peer"] != peer || previous["mine"].toBool() != mine)) return true;
     const auto created = wire["created_at"].toInteger();
     const auto transfer = wire["transfer_id"].toString();
+    const auto history = wire["history"].toObject();
+    const auto sender = history.isEmpty() ? from : history["from"].toString();
+    const auto recipient = history.isEmpty() ? to : history["to"].toString();
+    if ((!previous.isEmpty() && previous["seq"].toInteger() > 0 &&
+         previous["seq"] != wire["seq"]) || wire["seq"].toInteger() < 1) return true;
     QJsonObject message{{"id", id}, {"mine", mine}, {"peer", peer}, {"seq", wire["seq"]},
+        {"sender", sender}, {"recipient", recipient},
+        {"archived", wire["archived"].toBool()}, {"readAt", wire["read_at"]},
         {"created", created}, {"time", localTime(created)}, {"type", "text"}, {"size", 0},
         {"read", previous["read"].toBool() || wire["read_at"].toInteger() > 0},
         {"retracted", retracted}, {"replyTo", ""}, {"replyText", ""}, {"fileName", ""},
         {"transferId", ""}, {"localPath", ""}, {"state", mine ? "sent" : "received"}};
+    if (restore && !wire["indexed"].toBool()) {
+        message["unverified"] = true;
+        message["imported"] = true;
+    }
     if (retracted) {
         message["state"] = "retracted";
         message["text"] = QStringLiteral("消息已撤回");
         const auto job = m_tasks.value(previous["transferId"].toString());
-        if (job && !mine && job->state != "saved") {
+        if (!restore && job && (!mine || job->offer) && job->state != "saved" && job->state != "hosted") {
             if (job->stop) job->stop->store(true);
-            job->active = false; job->state = "canceled"; persist(job); schedule();
+            job->active = false; job->waiting = false; job->direct = false; job->state = "canceled";
+#ifdef PADESK_HAS_RTC
+            m_relay->withdrawn(id);
+#endif
+            if (mine) m_store.erase("snapshot", job->id);
+            persist(job); schedule();
         }
         m_store.erase("detail", id);
     } else {
-        const auto decrypted = m_identity.open(wire, m_keys.value(peer));
+        const auto decrypted = restore ? checkedMessage(verified, wire) :
+            history.isEmpty() ? m_identity.open(wire, m_keys.value(peer)) : openHistory(wire);
         if (!decrypted) {
             fail(decrypted.error);
             return true; // Do not let a forged envelope block all subsequent mail.
@@ -226,8 +397,29 @@ bool Desk::ingest(const QJsonObject &wire) {
             message["transferId"] = transfer;
             message["localPath"] = previous["localPath"].toString();
             message["state"] = mine ? "hosted" : "received";
-            if (job && job->message == id) {
-                if (mine && job->direction == "upload" && job->state != "deleted") {
+            const auto offer = wire["offer"].toObject();
+            if (offer["id"] == transfer && offer["message_id"] == id &&
+                offer["from"] == sender && offer["to"] == recipient &&
+                offer["size"].toInteger(-1) == manifest.value.size) {
+                message["offerStage"] = offer["stage"];
+                if (mine && offer["stage"] != "cloud") message["state"] = "waiting";
+            } else if (previous.contains("offerStage")) message["offerStage"] = previous["offerStage"];
+            if (job && job->message == id && !restore) {
+                if (mine && job->offer && job->direction == "upload" && sender == m_deviceId &&
+                    recipient == job->peer && !job->announced && job->size == manifest.value.size) {
+                    job->announced = true;
+                    if (job->state == "uploading" && !job->reserved && !job->committed) {
+                        job->localPath = job->source;
+                        job->waiting = false;
+                        job->active = false;
+                        job->state = "waiting";
+                        QTimer::singleShot(0, this, [this, job] {
+                            if (job->parked()) offerRequest(job);
+                            schedule();
+                        });
+                    }
+                    persist(job);
+                } else if (!job->offer && mine && job->direction == "upload" && job->state != "deleted") {
                     job->state = "hosted"; job->committed = true; job->active = false;
                     job->done = job->size; job->error.clear(); job->speed = 0;
                     job->localPath = job->source; persist(job);
@@ -244,8 +436,10 @@ bool Desk::ingest(const QJsonObject &wire) {
             }
         }
     }
+    if (restore && !wire["indexed"].toBool())
+        return m_store.put("message",id,message,peer,ordering(message));
     if (!saveMessage(message)) return false;
-    if (mine) m_store.erase("outbox", id);
+    if (mine && history.isEmpty() && !restore) m_store.erase("outbox", id);
     return true;
 }
 
@@ -265,6 +459,9 @@ void Desk::renderMessages() {
             if (!needle.isEmpty() && !r["text"].toString().contains(needle, Qt::CaseInsensitive) &&
                 !r["fileName"].toString().contains(needle, Qt::CaseInsensitive)) continue;
             auto card = r.toVariantMap();
+            card["canAccept"] = r["recipient"] == m_deviceId;
+            card.remove("sender");
+            card.remove("recipient");
             const auto id = r["id"].toString();
             const auto job = m_tasks.value(r["transferId"].toString());
             const auto size = r["size"].toInteger();
@@ -303,7 +500,7 @@ void Desk::markRead() {
     QJsonArray ids;
     for (const auto &id : std::as_const(m_visible)) {
         const auto row = m_window.value(id);
-        if (!row.isEmpty() && !row["mine"].toBool() && !row["read"].toBool() &&
+        if (!row.isEmpty() && !row["mine"].toBool() && !row["read"].toBool() && !row["unverified"].toBool() &&
             !row["retracted"].toBool() && row["seq"].toInteger() > 0 && row["peer"] == m_selectedDeviceId) {
             ids.append(id); m_readPending.insert(id);
         }
@@ -322,6 +519,34 @@ void Desk::markRead() {
 }
 void Desk::searchMessages(const QString &needle) {
     m_search = needle; renderMessages();
+}
+void Desk::saveDraft(const QString &peer, const QString &text, const QString &reply) {
+    if (!validPeer(peer) || !m_store.isOpen() || text.size()>1024*1024) return;
+    m_drafts.insert(peer,{{"text",text},{"reply",isId(reply) ? reply : QString{}}});
+    if (text.isEmpty() && reply.isEmpty()) flushDrafts();
+    else m_draftTimer.start(350);
+}
+void Desk::flushDrafts() {
+    m_draftTimer.stop();
+    if (!m_store.isOpen()) return;
+    const auto drafts=std::exchange(m_drafts,{});
+    for (auto it=drafts.cbegin();it!=drafts.cend();++it) {
+        const bool empty=it->value("text").toString().isEmpty() && it->value("reply").toString().isEmpty();
+        if (!(empty ? m_store.erase("draft",it.key()) : m_store.put("draft",it.key(),it.value(),it.key())))
+            fail(m_store.lastError());
+    }
+}
+QVariantMap Desk::localDraft(const QString &peer) const {
+    if (!validPeer(peer) || !m_store.isOpen()) return {};
+    const auto local = m_drafts.contains(peer) ? m_drafts.value(peer) : m_store.get("draft",peer);
+    QVariantMap result{{"text",local["text"].toString()}};
+    const auto reply = local["reply"].toString();
+    if (isId(reply)) {
+        const auto row = m_store.get("message",reply);
+        if (row["peer"]==peer && !row["retracted"].toBool())
+            result["quoted"]=QVariantMap{{"id",reply},{"body",(row["type"]=="text" ? row["text"] : row["fileName"]).toString().left(256)}};
+    }
+    return result;
 }
 void Desk::loadOlderMessages() { sync(true); }
 
@@ -361,6 +586,11 @@ bool Desk::enqueue(const QJsonObject &payload) {
     QJsonObject wire{{"id", id}, {"to", peer}, {"body", QString::fromLatin1(sealed.value)}};
     const auto transfer = payload["attachment"].toObject()["id"].toString();
     if (!transfer.isEmpty()) wire["transfer_id"] = transfer;
+    const auto task = m_tasks.value(transfer);
+    if (task && task->offer && task->message == id && task->direction == "upload" && !task->drive) {
+        wire["offer_size"] = task->size;
+        wire["offer_direct"] = true;
+    }
     const auto now = QDateTime::currentSecsSinceEpoch();
     if (!m_store.put("outbox", id, wire, peer, now)) { fail(m_store.lastError()); return false; }
     if (transfer.isEmpty()) {
@@ -376,10 +606,11 @@ bool Desk::enqueue(const QJsonObject &payload) {
 }
 void Desk::submitMessage(const QString &id) {
     if (m_sending.contains(id)) return;
-    const auto wire = m_store.get("outbox", id);
+    auto wire = m_store.get("outbox", id);
     const auto peer = wire["to"].toString(), transfer = wire["transfer_id"].toString();
     if (wire.isEmpty() || !validPeer(peer)) return;
     m_sending.insert(id);
+    attachHistory(wire);
     m_api.post("/messages", wire, [this, id, peer, transfer](Response response) {
         m_sending.remove(id);
         const auto job = m_tasks.value(transfer);
@@ -396,6 +627,10 @@ void Desk::submitMessage(const QString &id) {
                 fail(error);
             }
         } else {
+            queueBackfill();
+            // The immutable delivery ACK intentionally has no account-specific
+            // archive state. Fetch the small index once for a burst of sends.
+            if (m_historyReady && !m_historyEvents.isActive()) m_historyEvents.start(180);
             conversations();
             if (job) refreshLibrary();
         }
@@ -405,8 +640,11 @@ void Desk::submitMessage(const QString &id) {
 void Desk::restoreOutbox() {
     for (const auto &wire : m_store.list("outbox", {}, 12)) {
         const auto id = wire["id"].toString();
-        if (wire["transfer_id"].toString().isEmpty() && m_store.get("message", id)["state"] == "sending")
-            submitMessage(id);
+        auto row=m_store.get("message",id);
+        if (wire["transfer_id"].toString().isEmpty() && row["state"]=="sending") {
+            row["state"]="failed";
+            saveMessage(row);
+        }
     }
 }
 void Desk::retryMessage(const QString &id) {
@@ -426,7 +664,7 @@ void Desk::deleteLocal(const QString &id) {
     const auto card = m_store.get("message", id);
     if (card.isEmpty()) return;
     const auto task = m_tasks.value(card["transferId"].toString());
-    if (m_sending.contains(id) || (task && task->active)) return fail(QStringLiteral("传输进行中，请先取消任务。"));
+    if (m_sending.contains(id) || (task && (task->active || task->parked()))) return fail(QStringLiteral("传输进行中，请先取消任务。"));
     if (!m_store.put("hidden", id, {{"at", QDateTime::currentSecsSinceEpoch()}})) return fail(m_store.lastError());
     for (const auto *kind : {"outbox", "detail", "message"}) m_store.erase(kind, id);
     m_thumbnails.remove(id); m_window.remove(id);

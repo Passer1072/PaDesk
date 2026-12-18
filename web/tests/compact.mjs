@@ -58,7 +58,15 @@ await fixture(async({open,root,code,password,errors})=>{
 
   const [chooser]=await Promise.all([p.waitForEvent('filechooser'),action(p,'添加文件').click()])
   await chooser.setFiles([0,1,2,3].map(i=>({name:'出行照片长文件名-'+i+'.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4096,i)})))
-  await action(p,'确认发送').click()
+  await action(p,'发送').click()
+  if((await (await fetch(root+'/v1/health')).json()).transfer_offers===1){
+    await p.locator('.history .fileCard').nth(3).waitFor()
+    for(let i=0;i<4;i++){
+      const item=p.locator('.history .hasFile').nth(i)
+      await action(item,'立即发送').click()
+      await action(item,'下载').waitFor()
+    }
+  }
   await action(p,'传输记录').first().click()
   await p.locator('.jobText').filter({hasText:'已归档'}).nth(3).waitFor()
   for(const size of sizes.slice(0,3)){
@@ -134,10 +142,17 @@ await fixture(async({open,root,code,password,errors})=>{
     await verify(p,['.tools button','.tools .minimized button','.send','.roomHead button'])
     await action(p,'跳至最新').click()
     await settle(p)
-    assert.ok(await p.locator('.history .fileCard').last().evaluate(card=>{
-      const r=card.querySelector(':scope>svg').getBoundingClientRect()
-      return card.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))
-    }),'remote toolbar blocks the download action at '+size)
+    // Locate and hit-test in one frame. Incoming read receipts may replace
+    // the history nodes between a locator lookup and a separate evaluation.
+    const hit=await p.evaluate(()=>{
+      const card=[...document.querySelectorAll('.history .fileCard')].at(-1)
+      const area=card.parentElement.querySelector('[aria-label="下载"]')??card
+      const r=area.querySelector(':scope>svg').getBoundingClientRect()
+      const target=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)
+      return area.contains(target)?'ok':[target?.className,r.toJSON(),card.closest('.history').getBoundingClientRect().toJSON()]
+    })
+    if(hit!=='ok')await screenshot(p,'compact-target-'+size.join('x'))
+    assert.equal(hit,'ok','remote toolbar blocks the download action at '+size+' '+JSON.stringify(hit))
     if(size[0]===320||size[0]===360)await screenshot(p,'compact-session-'+size.join('x'))
   }
   await resize(p,sizes[0])

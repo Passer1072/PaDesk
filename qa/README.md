@@ -1,39 +1,34 @@
-# PaDesk 桌面交互回归
+# PaDesk 0.2.8 桌面交互回归
 
-测试进程使用真实 C++ `Desk`、随应用打包的 QML 和独立 PaCore 子进程。所有账号、设备身份、应用设置、传输内容和服务端数据均在测试时临时创建。子进程只监听 `127.0.0.1` 的临时端口，账户表单提交前核对本次地址。默认关闭 RTC 测试，避免向外部 STUN、TURN 或公网服务发请求。
+Qt Test 将真实 `Desk`、QML 和 PaCore 放在离线隔离环境中测试。子进程只监听 `127.0.0.1` 下的临时端口。账号、设备身份、应用设置和传输内容均由测试生成。Qt 使用离屏窗口和进程内模拟剪贴板，禁止启动终端、打开真实文件选择器或读取用户数据。
 
 ## 在 Windows 运行
 
-需要 Visual Studio 2022 的 C++ x64 工具链、CMake、Qt 6.12.x MSVC（含 WebSockets）、libsodium 和本地 PaCore 可执行文件。拖放通过 Qt 平台层模拟，测试构建需要 Qt GuiPrivate，运行库须与编译所用 Qt 完全一致。应用本身不引入这个测试依赖。SSH 表单测试需要系统中存在 Windows OpenSSH 客户端。测试进程仅模拟终端可用性，禁止激活启动终端的按钮。
+使用 Visual Studio 2022 C++ x64、CMake、Qt 6.12.x MSVC、libsodium、libdatachannel、同版 `padesk_account.lib` 和支持 OPAQUE、账号好友、云端聊天记录、单文件邀请及同账号状态通知的测试版 PaCore。Qt 需包含 WebSockets 与 GuiPrivate。拖放使用 Qt 平台层，运行库与编译所用 Qt 必须匹配。SSH 表单检查本机 OpenSSH 可用性，用临时文件模拟终端别名。
+
+下面两处路径换成已编译的本地测试文件。脚本从 `vendor` 加载 Qt 和 libsodium，构建采用 `--parallel 1` 与 `/MP1`。`-Workers` 只控制不同屏幕缩放的测试进程。默认启用 RTC 编译支持，测试端点为回环地址，不向外部 STUN 或 TURN 服务器发请求。可传 `-NoRtc` 运行不含 RTC 的组件测试。
 
 ```powershell
-# 在 PaDesk 仓库中执行，默认使用 vendor 下的 Qt 和 libsodium
-.\qa\run-windows.ps1
-# 指定可信的本机测试服务二进制，跑五档界面缩放
-.\qa\run-windows.ps1 -Core '.\build\test-only\pacore.exe' -Scale 1,1.25,1.5,1.75,2 -Cases login,responsive,localFeedback
-# 只回归云盘和历史记录，按五档屏幕缩放逐轮启动
-.\qa\run-windows.ps1 -Scale 1,1.25,1.5,1.75,2 -Cases driveViewport,driveReserve,drivePages,historyPages
-# 窄窗弹层、按设备筛选和所有者 SSH 表单
-.\qa\run-windows.ps1 -Scale 1,1.25,1.5,1.75,2 -Cases narrowPanels,ownerSshModes
-# 弹层切换、错误提示与刚置顶后的邀请入口
-.\qa\run-windows.ps1 -Cases noticeTransitions,namesAndPrivacy
-# 成员容量，用支持 API 1.4 的本地 PaCore 测试副本
-.\qa\run-windows.ps1 -Core '.\build\qa\owner-debug\pacore.exe' -Scale 1,1.25,1.5,1.75,2 -Cases memberQuotas,memberQuotaUsage,memberQuotaConflict
-# 全套通过后可在 PowerShell 7 生成带实测截图与响应数据的离线报告
-.\qa\run-windows.ps1 -Scale 1,1.25,1.5,1.75,2
-# PowerShell 7 也可选择分批并行，每档启动独立进程。测时需考虑同时运行的其他进程。
-.\qa\run-windows.ps1 -Core '.\build\qa\owner-debug\pacore.exe' -Scale 1,1.25,1.5,1.75,2 -Workers 3
-# 仅核对日志、截图和报告内容，不覆写已有 HTML
+# 在 PaDesk 仓库中用 PowerShell 7 执行
+$env:PADESK_TEST_CORE = (Resolve-Path '.\build\test-only\pacore.exe').ProviderPath
+$env:PADESK_ACCOUNT_LIBRARY = (Resolve-Path '.\build\test-only\padesk_account.lib').ProviderPath
+# 重点功能回归
+.\qa\run-windows.ps1 -Cases physicalScreens,attachmentQueue,fileInvitations,cloudAndLocal,deviceSafety,namesAndPrivacy
+# 当前源码没有变化时可以复用刚构建的程序
+.\qa\run-windows.ps1 -SkipBuild -Cases driveViewport,driveReserve,drivePages,historyPages
+# 验收前跑完整 5 档，再核对日志、截图和导出报告
+.\qa\run-windows.ps1 -Scale 1,1.25,1.5,1.75,2 -Workers 2
 .\qa\export-report.ps1 -ValidateOnly
-# 生成独立离线报告
 .\qa\export-report.ps1
-# 单独运行远控请求弹层的离线模拟，不启动 PaCore 或远控后端
+# 单独验证远控同意窗口，不连接远控后端
 .\qa\consent\run-windows.ps1
 ```
 
-也可设置 `PADESK_TEST_CORE`。请传入本地二进制文件路径，不能传生产地址。报告写入 `build/qa/ui-<缩放>.txt`，屏幕证据写入 `build/qa/Release/evidence-<缩放>/`。同档重跑会替换对应报告，未执行的截图可能来自上次，判定以本次报告为准。
+可用 `-Core` 和 `-AccountLibrary` 直接传入本地可执行文件与静态库。构建和导出脚本支持 `-BuildDirectory`，默认使用 `build/qa-028-offers`。每档输出 `ui-<缩放>.txt` 和 `Release/evidence-<缩放>/`。同档重跑会替换日志，未执行的截图可能来自上次。每次改动程序或 QML 后都要重新构建。
 
-导出脚本会核对 5 份原生测试日志、每份 17 个交互用例、计时结果和所引用截图的写入时间。云盘和成员容量的 360×294 与 360×480 截图按实际屏幕缩放检查物理像素。若日志不全、测试失败、用例被跳过、截图时间与本轮不符或测试程序重新构建过，脚本会停止生成报告。生成的 `build/qa/PaDesk-QA.html` 已嵌入所有示例截图，可单独离线查看。
+导出脚本会核对五份本轮原生日志、每份 24 条交互流程、响应计时和引用截图的写入时间。检查登录选项、云盘、成员容量、待发区、文件收发卡片和传输列表的 360×294 和 360×480 物理像素，同时核对 15 个大屏渲染帧。分数缩放时，Qt 对逻辑尺寸取整可能使截图与目标相差 1 个物理像素。日志不全、有未通过或跳过的用例、图证过期或程序重新构建过时停止导出。`build/qa-028-offers/PaDesk-QA.html` 内嵌图片，可离线查看。
+
+首次完整回归已包含文件邀请。如需单独复验界面稳定后拍摄的拒收和超额卡片，请保持同一份产品源码与测试核心，指定新的构建目录运行 `.\qa\run-windows.ps1 -BuildDirectory .\build\qa-028-offers\focus -Scale 1,1.25,1.5,1.75,2 -Cases fileInvitations`，随后给导出脚本附加 `-OfferBuildDirectory .\build\qa-028-offers\focus`。导出时额外检查五份复测日志、实际传输字节、截图时间和服务程序的 SHA-256，并标注三张图片来源。重复用例不增加主报告通过数。使用 `-NoRtc` 时跳过文件邀请直连用例，无法导出全量通过报告。
 
 ## 覆盖内容
 
@@ -42,11 +37,18 @@
 | `memberQuotas` | 成员看不到管理入口，调用客户端方法也无法读取或修改配额。所有者调整本人和成员额度，检查 2.147483648 GB 与 MB 无损换算、上限和超 1 字节、取消、Esc、0 额度、无余量时禁止重置、恢复默认与退出清空。三人列表检查滚轮、键盘和 32 位账号 |
 | `memberQuotaUsage` | 上传 8192 字节，暂停另一笔 12583035 字节上传。配额少 1 字节时拦截，正好容纳已用与预留时允许续传。核对入库、清理、恢复默认与本机源文件 |
 | `memberQuotaConflict` | 同一所有者两台已批准设备同时调整成员容量。旧提案提交时保留输入并显示冲突，核对另一端已提交的额度，刷新后重新确认 |
-| `login` | 空账号和短密码、焦点、模式切换清除口令、最小登录窗、主题入口图标 |
+| `login` | 空账号和短密码、焦点、模式切换清除口令、最小登录窗、主题入口图标、Windows 三个开关联动和注册页隔离 |
 | `session` | 两个窗口通过真实注册和设备批准流程，核对指纹，收发中英文、表情和引用回复 |
 | `responsive` | 4 种布局 × 4 套配色，4 种布局各 20 种窗口尺寸，核心按钮裁切与上下笔画像素、搜索开关焦点、界面缩放上限及草稿送达 |
-| `namesAndPrivacy` | 三个窗口、两个账号、两台同名设备，成员隔离、按编号搜索、草稿分离、待确认时改选目标、转发确认、置顶、好友备注仅自己可见、取消和确认删除好友 |
-| `historyPages` | 接收方离线时发送 45 条消息，重新登录只加载后 40 条。搜索旧消息，手动加载，再退出搜索检查 45 条不重复 |
+| `physicalScreens` | 每档使用实际截图校验 1920×1080、2560×1440、3840×2160 三种物理分辨率。另测 360×294、360×480、375×667、390×844、430×932、844×390 六种逻辑窗口。检查待发卡、文字、大小、移除和发送入口，无上传和容量预留 |
+| `attachmentQueue` | 粘贴文字、位图和带预览的文件，重复拖入去重，缩放窗口和快速滚动到首尾，逐项移除。重新登录确认待发区仍在，点击后仅发送保留的文件邀请和文字，接收端不自动下载。源文件变化时保留草稿 |
+| `fileInvitations` | 两账号三台隔离设备。11 种宽高检查待接收卡片、立即发送、暂停和取消。核对 48,017 字节真实回环直传及云端留存、同大小提前归档后点击下载、拒绝、确认及取消发送、2,500,001 字节超额文件仅直传。核对文件散列、预留、消息编号、单件同意与长期权限。已批准的另一个设备等待时不能代收，归档后可见下载入口，未自动下载 |
+| `cloudAndLocal` | 接收端后台不自动已读，前台阅读同步，独立文件与聊天分别计量。预留改为 2,000,001 字节、恢复默认，管理记录按会话和文字筛选。确认清理云端，取消删除本机，检查重新登录后的本机记录与草稿 |
+| `deviceSafety` | 本机无自撤销入口，修改密码输入校验、关闭清空与取消应急码生成。实际执行另一台设备下线和重新登录，确认草稿保留。删除授权后需重新批准，恢复申请在确认页取消 |
+| `accountFriendSync` | 双方各两台已批准设备，检查备注、置顶、最后访问设备、网络中断与恢复、草稿隔离、直连和远控权限、解除设备与删除好友 |
+| `inlineFriends` | 点好友直接展开设备和打开会话，验证备注或用户名固定、跨设备汇总未读、筛选保留角标、单设备、多设备切换、重新登录恢复、解除配对回退、键盘和触控操作，以及独立的管理入口 |
+| `namesAndPrivacy` | 三个窗口、两个账号、两台同名设备，按编号搜索和会话草稿隔离。另一台已批准设备打开同一好友会话，核对消息 ID、序号及已读回执。另测转发确认、置顶、好友备注和删除 |
+| `historyPages` | 接收方离线时发送 45 条消息，重新登录只加载后 40 条。搜索旧消息，手动加载，再退出搜索检查 45 条不重复。主动向上翻阅后收到新消息，当前阅读位置仍然可见，点击返回最新可见新内容 |
 | `noticeTransitions` | 用真实宿主显示“已更新”，立即打开选择器和云盘验证清除。输入无效好友码触发隔离服务错误，确认切换弹层后仍保留，点击关闭后继续操作。置顶时无提示且可立即点击邀请入口由 `namesAndPrivacy` 验证 |
 | `narrowPanels` | 窄窗四边背景像素、长名设备搜索与邀请、传输记录逐卡滚动和筛选、转到云盘、会话文件空状态与分类查询、定位原消息 |
 | `ownerSshModes` | 检查仅所有者可见的 SSH 模式、空用户名、空端口、0 与 65535、关闭重置。已打开弹层时动态切换 100% → 150% → 90%，缩窗后重开。主窗口最低 360×294，另用独立 320×240 固定缩放宿主检查并排布局 |
@@ -57,10 +59,10 @@
 | `offlineFolder` | 拒绝外部链接、取消后无任务、32 MiB 以上文件夹拖放、部分完成后暂停与继续、离线归档和发送方退出后取件、空目录和零字节、文件 SHA-256、手动清理后释放配额且保留本机副本 |
 | `localFeedback` | 预热后 100 次开关搜索，记录 Qt 内部点击到首个 frameSwapped 信号的 P50、P95 和最大耗时 |
 
-云盘安全回归会在选择 1、7 和 40 项时直接点按「一键清理」「更多清理选项」的屏幕坐标，检查按钮可见且禁用、未进入清理状态、没有预览或弹层、选中数量与已用容量不变。清空勾选后，实点打开清理菜单，再用聊天归档验证一键清理可以预览并取消。删除所选的确认页还需保留精确字节数。
+云盘满额和预留上传测试先检查默认聊天容量，再通过界面将这个临时账号的聊天预留调整至 0。选择 1、7 和 40 项时直接点按「一键清理」「更多清理选项」的屏幕坐标，检查按钮可见且禁用、未进入清理状态、没有预览或弹层、选中数量与已用容量不变。清空勾选后，实点打开清理菜单，再用聊天归档验证一键清理可以预览并取消。删除所选的确认页还需保留精确字节数。
 
 若遇到错投、丢草稿、假归档、无法操作、图标空白或 QML 引擎警告，用例失败并输出最近步骤。所有窗口采用离屏软件渲染。测量止于 Qt 排队呈现，不能代替物理显示延迟、远控延迟或真实网络吞吐。触控、系统中文输入法、系统文件对话框、跨屏混合 DPI、显卡渲染、GNOME Wayland、iOS 和网页需另做对应平台验收。
 
 ### 远控请求弹层的独立组件测试
 
-`qa/consent` 使用真实 `RemoteConsent.qml` 与纯内存模拟请求。测试程序只链接 Qt，不加载桌面客户端的远控、SSH、媒体或网络控制器。每档屏幕缩放都检查同一请求在窗口缩放过程中的居中位置、按钮完整性、默认焦点与指纹变更后的授权禁用。实际输入只发送 Esc 和点击“拒绝”，核对两次拒绝、零次授权。日志和截图在 `build/qa/consent`，此组件测试单独计数。
+`qa/consent` 使用真实 `RemoteConsent.qml` 与纯内存模拟请求。测试程序只链接 Qt，不加载桌面客户端的远控、SSH、媒体或网络控制器。每档屏幕缩放都检查同一请求在窗口缩放过程中的居中位置、按钮完整性、默认焦点与指纹变更后的授权禁用。实际输入只发送 Esc 和点击“拒绝”，核对两次拒绝、零次授权。日志和截图在 `build/qa-028-offers/consent`，此组件测试单独计数。

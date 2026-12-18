@@ -50,8 +50,10 @@ Sheet {
                                                        () => Qt.openUrlExternally(m.text.trim())))
         }
         OptionRow {
-            text: "下载到本机"
-            visible: !menu.textOnly && menu.available && !menu.message.localPath && menu.message.state === "received"
+            text: menu.message.offerStage ? "接收并保存到本机" : "下载到本机"
+            visible: !menu.textOnly && menu.available && !menu.message.localPath && ["received", "hosted"].includes(menu.message.state)
+                     && (!menu.message.offerStage || menu.message.offerStage === "cloud"
+                         || (menu.message.canAccept && ["waiting","accepted","cloud_requested","uploading"].includes(menu.message.offerStage)))
             width: parent.width
             glyph: "download"
             onClicked: menu.act(m => desk.download(m.id))

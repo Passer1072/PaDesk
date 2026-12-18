@@ -45,6 +45,7 @@ QtObject {
     readonly property color good: dark ? "#65dba9" : "#08734c"
     readonly property color warning: dark ? "#f5c175" : "#934110"
     readonly property color bad: dark ? "#ff9a9d" : "#ad2538"
+    readonly property color unread: "#df283b"
     readonly property color dangerButton: "#b22c3e"
     readonly property int bubble: [9, 13, 17, 21][layoutIndex]
     readonly property int radius: [9, 11, 14, 18][layoutIndex]
@@ -76,7 +77,7 @@ QtObject {
     }
 
     // A friend's account is a navigation group, never an implicit send target.
-    function destinations(devices) {
+    function destinations(devices, expandedFriend, allDevices = devices) {
         const own = []
         const friends = new Map()
         for (const d of devices) {
@@ -89,15 +90,29 @@ QtObject {
             if (!friends.has(key))
                 friends.set(key, { kind: "friend", id: key, ownerId: d.ownerId || "",
                                    name: d.alias || d.owner || "好友", owner: d.owner || "",
-                                   ids: [], unread: 0, online: false })
+                                   expanded: key === expandedFriend,
+                                   ids: [], devices: [], total: 0, unread: 0, online: false })
             const f = friends.get(key)
             f.ids.push(d.id)
-            f.unread += d.unread || 0
-            f.online = f.online || d.online
+            f.devices.push(d)
         }
         if (!friends.size) return own
+        // Searching filters the child rows, never the account's identity or unread total.
+        for (const d of allDevices) {
+            if (!d?.id || d.pending || d.mine) continue
+            const f = friends.get(d.ownerId || d.id)
+            if (!f) continue
+            if (d.alias) f.name = d.alias
+            f.total++
+            f.unread += Math.max(0, Number(d.unread) || 0)
+            f.online = f.online || d.online
+        }
         const all = own.concat([{kind: "separator"}])
-        friends.forEach(f => all.push(f))
+        friends.forEach(f => {
+            all.push(f)
+            if (f.expanded)
+                for (const d of f.devices) all.push({kind: "device", device: d, nested: true})
+        })
         return all
     }
 
@@ -133,11 +148,35 @@ QtObject {
             queued: "等待中", preparing: "正在准备", sending: "发送中", sent: "已发送",
             received: "已接收", failed: "失败", uploading: "正在归档", hosted: "已归档",
             downloading: "正在下载", paused: "已暂停", saved: "已保存", canceled: "已取消",
+            waiting: "等待接收方同意", cloudWait: "等待云端归档", direct: "正在直传", declined: "对方已拒绝",
             delivered: "已送达", read: "已读", withdrawn: "已撤回", deleted: "已删除"
         })[state] || ""
     }
 
     function running(state) {
         return state === "uploading" || state === "downloading"
+    }
+    function offerText(task, message) {
+        if (task.offer) {
+            if (task.state === "waiting" && task.offerKnown && !task.canCloud)
+                return task.peerOnline ? "等待接收方同意 · 仅直连" : "等待对方上线 · 仅直连"
+            if (task.state === "hosted" && task.delivered) return "已送达 · 已归档"
+            if (task.state === "uploading" && task.delivered) return "已送达 · 正在归档"
+            if (task.state === "downloading" && task.direct) return "正在直传"
+            if (task.state === "delivered") return "已送达 · 未归档"
+            if (task.state === "direct" || task.state === "waiting" || task.state === "cloudWait")
+                return stateText(task.state)
+        }
+        if (!task.id && message?.offerStage && !message.localPath && message.state !== "deleted") {
+            const stage = message.offerStage
+            if (stage === "declined") return message.mine ? "对方已拒绝" : "已拒绝"
+            if (stage === "deleted") return "核心副本已删除"
+            if (stage === "cancelled") return "已取消"
+            if (stage === "cloud") return "已归档"
+            if (stage === "received") return "已送达"
+            if (stage === "uploading" || stage === "cloud_requested") return "正在归档"
+            return message.canAccept ? "待接收" : "等待接收方同意"
+        }
+        return ""
     }
 }

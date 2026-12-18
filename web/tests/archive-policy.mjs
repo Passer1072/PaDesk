@@ -29,6 +29,12 @@ for(const mode of ['production','public-release','private-lan','rtc-lab']){
       fetch:async path=>{calls.push(path);return {ok:true,json:async()=>({})}}
     })
     const api=new Api()
+    const small='/transfers/0bc46ce2-3494-4ace-8fd6-7f11720491cf/fallback'
+    for(const method of ['GET','PUT']){
+      await assert.rejects(api.response(small,{method},()=>{}),/未授权/)
+      await assert.rejects(api.response(small+'?index=0',{method},()=>{}),/未授权/)
+    }
+    assert.deepEqual(calls,[],'No device token, no calls to the small-file endpoint')
     await api.post('/transfers',{})
     const chunk='/transfers/abc/chunks/1'
     const put=path=>api.response(path,{method:'PUT',body:new Uint8Array(3)},()=>{})

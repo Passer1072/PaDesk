@@ -2,6 +2,10 @@
 [CmdletBinding()]
 param(
     [string]$Core = $env:PADESK_TEST_CORE,
+    [string]$AccountLibrary = $env:PADESK_ACCOUNT_LIBRARY,
+    [string]$BuildDirectory = (Join-Path $PSScriptRoot '..\build\qa-028-offers'),
+    [switch]$SkipBuild,
+    [switch]$NoRtc,
     [string]$QtRoot = (Join-Path $PSScriptRoot '..\vendor\Qt'),
     [string]$SodiumRoot = (Join-Path $PSScriptRoot '..\vendor\libsodium'),
     [ValidateSet('1', '1.25', '1.5', '1.75', '2')]
@@ -17,21 +21,41 @@ if (!$Core) { throw 'Set PADESK_TEST_CORE or pass -Core with a local test server
 $Core = (Resolve-Path -LiteralPath $Core).ProviderPath
 $QtRoot = (Resolve-Path -LiteralPath $QtRoot).ProviderPath
 $SodiumRoot = (Resolve-Path -LiteralPath $SodiumRoot).ProviderPath
-$build = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\build\qa'))
+$build = [IO.Path]::GetFullPath($BuildDirectory)
+if (!$SkipBuild) {
+    if (!$AccountLibrary) { throw 'Pass -AccountLibrary with the local padesk_account.lib from the same release.' }
+    $AccountLibrary = (Resolve-Path -LiteralPath $AccountLibrary).ProviderPath
+}
+$temp = Join-Path $build 'tmp'
+$null = New-Item -ItemType Directory -Path $temp -Force
 $before = @{}
-foreach ($key in 'PATH','QT_PLUGIN_PATH','QML_IMPORT_PATH','PADESK_TEST_CORE','QT_SCALE_FACTOR') {
+foreach ($key in 'PATH','QT_PLUGIN_PATH','QML_IMPORT_PATH','PADESK_TEST_CORE','QT_SCALE_FACTOR','QT_FORCE_STDERR_LOGGING',
+         'TEMP','TMP','TMPDIR','_CL_','CMAKE_BUILD_PARALLEL_LEVEL','DOTNET_CLI_HOME','DOTNET_CLI_TELEMETRY_OPTOUT',
+         'USERPROFILE','HOME','APPDATA','LOCALAPPDATA','QT_QPA_PLATFORM','QML_DISABLE_DISK_CACHE') {
     $before[$key] = [Environment]::GetEnvironmentVariable($key)
 }
 try {
     $env:PATH = (Join-Path $QtRoot 'bin') + ';' + $before['PATH']
     $env:QT_PLUGIN_PATH = Join-Path $QtRoot 'plugins'
     $env:QML_IMPORT_PATH = Join-Path $QtRoot 'qml'
-    $env:PADESK_TEST_CORE = $Core
-    cmake -S $PSScriptRoot -B $build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_PREFIX_PATH=$QtRoot" "-DSODIUM_ROOT=$SodiumRoot" -DPADESK_RTC=OFF -DCMAKE_CONFIGURATION_TYPES=Release
-    if ($LASTEXITCODE) { throw "Cannot configure QA project ($LASTEXITCODE)" }
-    cmake --build $build --config Release --target padesk_ui_qa --parallel 3
-    if ($LASTEXITCODE) { throw "Cannot build QA project ($LASTEXITCODE)" }
+    $env:TEMP=$temp; $env:TMP=$temp; $env:TMPDIR=$temp
+    $env:DOTNET_CLI_HOME=$temp; $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
+    $env:_CL_='/MP1'; $env:CMAKE_BUILD_PARALLEL_LEVEL='1'
+    $env:QT_QPA_PLATFORM='offscreen'; $env:QML_DISABLE_DISK_CACHE='1'; $env:QT_FORCE_STDERR_LOGGING='1'
+    if (!$SkipBuild) {
+        $rtc = if ($NoRtc) { 'OFF' } else { 'ON' }
+        cmake -S $PSScriptRoot -B $build -G 'Visual Studio 17 2022' -A x64 "-DCMAKE_PREFIX_PATH=$QtRoot" "-DSODIUM_ROOT=$SodiumRoot" "-DPADESK_RTC=$rtc" -DPADESK_MF=OFF "-DPADESK_ACCOUNT_LIBRARY=$AccountLibrary" -DPADESK_REQUIRE_ACCOUNT=ON
+        if ($LASTEXITCODE) { throw "Cannot configure QA project ($LASTEXITCODE)" }
+        cmake --build $build --config Release --target padesk_ui_qa --parallel 1 -- /p:MultiProcessorCompilation=false
+        if ($LASTEXITCODE) { throw "Cannot build QA project ($LASTEXITCODE)" }
+    }
     $exe = Join-Path $build 'Release\padesk_ui_qa.exe'
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Cannot find $exe" }
+    $env:PADESK_TEST_CORE = Join-Path $build 'qa-pacore.exe'
+    if ($Core -ne $env:PADESK_TEST_CORE) {
+        Copy-Item -LiteralPath $Core -Destination $env:PADESK_TEST_CORE -Force
+    }
+    $env:USERPROFILE=$temp; $env:HOME=$temp; $env:APPDATA=$temp; $env:LOCALAPPDATA=$temp
     if ($Workers -eq 1) {
         foreach ($factor in $Scale) {
             $env:QT_SCALE_FACTOR = $factor

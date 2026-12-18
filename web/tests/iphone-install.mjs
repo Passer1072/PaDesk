@@ -36,12 +36,14 @@ await fixture(async({open,root,events,code,password})=>{
     await phone.setViewportSize({width,height})
     const report=await phone.evaluate(async()=>{
       await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
-      return {over:document.documentElement.scrollWidth-innerWidth,fields:[...document.querySelectorAll('form input, form button.submit')].map(el=>{
+      const recovery=document.getElementById('auth-本机原密码')
+      const hidden=!!recovery&&!recovery.getClientRects().length&&!recovery.required&&!recovery.value
+      return {over:document.documentElement.scrollWidth-innerWidth,hidden,fields:[...document.querySelectorAll('form input:not(#auth-本机原密码), form button.submit')].map(el=>{
         const rect=el.getBoundingClientRect()
         return rect.left>=0&&rect.right<=innerWidth+1&&rect.width>100&&rect.height>=30
       })}
     })
-    assert(report.over<=1 && report.fields.length===4 && report.fields.every(Boolean), JSON.stringify({width,height,report}))
+    assert(report.hidden&&report.over<=1 && report.fields.length===4 && report.fields.every(Boolean), JSON.stringify({width,height,report}))
   }
   assert.equal(events.length,0)
   console.log('PASS Apple touch icon, manifest, six portrait and landscape login sizes')

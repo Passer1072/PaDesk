@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {fixture,action,screenshot,sign} from './fixture.mjs'
+import {archiveFixture as fixture,action,screenshot,sign} from './fixture.mjs'
 import {randomBytes,createHash} from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -28,7 +28,7 @@ await fixture(async({open,tmp,code,password,events,stub,errors})=>{
   const name='合成资料-设备互传.bin'
   stub.failChunk=2
   await choose(a,'添加文件',{name,mimeType:'application/octet-stream',buffer:img})
-  await action(a,'确认发送').click()
+  await action(a,'发送').click()
   const pending=a.locator('.history .pendingFile[data-pending-file]').filter({hasText:name})
   await pending.getByRole('button',{name:'重试发送'}).waitFor()
   assert.equal(await a.locator('dialog[open]').count(),0,'keep the active conversation visible')
@@ -63,7 +63,7 @@ await fixture(async({open,tmp,code,password,events,stub,errors})=>{
   await fs.writeFile(path.join(folder,'空文件.txt'),'')
   await fs.writeFile(path.join(folder,'子目录','文档.txt'),'你好 PaDesk')
   await choose(a,'文件夹',folder)
-  await action(a,'确认发送').click()
+  await action(a,'发送').click()
   await action(a,'传输记录').first().click()
   await a.locator('.jobs .jobText').first().filter({hasText:/已归档/}).waitFor()
   await close(a)

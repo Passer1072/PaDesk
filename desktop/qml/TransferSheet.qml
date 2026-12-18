@@ -72,21 +72,22 @@ Sheet {
                 event.accepted = true
             }
         }
-        model: !panel.visible ? [] : desk.transfers.filter(t => !panel.activeOnly || ["uploading", "downloading", "paused", "failed", "queued", "preparing"].includes(t.state))
+        model: !panel.visible ? [] : desk.transfers.filter(t => !panel.activeOnly || ["uploading", "downloading", "paused", "failed", "queued", "preparing", "waiting", "direct", "cloudWait"].includes(t.state))
         delegate: Rectangle {
             id: card
             required property var modelData
             readonly property var task: modelData
             readonly property bool showProgress: Theme.running(task.state) || task.state === "paused"
             width: list.width - 6
-            height: Math.max(list.rowSize, lines.implicitHeight + 21)
+            height: Math.max(list.rowSize, lines.implicitHeight + (panel.denseHeader ? 16 : 21))
             visible: y + height > list.contentY && y < list.contentY + list.height
             radius: Theme.radius
             color: Theme.paper
             border.color: Theme.line
             ColumnLayout {
                 id: lines
-                x: 11; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 22; spacing: 7
+                x: 11; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 22
+                spacing: panel.denseHeader ? 4 : 7
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 7
@@ -108,7 +109,7 @@ Sheet {
                     }
                     TransferControls { host: panel.host; task: card.task }
                     ActionButton {
-                        visible: !!card.task.localPath
+                        visible: !!card.task.localPath && ["hosted","delivered","saved"].includes(card.task.state)
                         glyph: "folder"; hint: "在文件夹中显示"; extent: 33
                         onClicked: desk.revealFile(card.task.messageId)
                     }
@@ -122,17 +123,21 @@ Sheet {
                 RowLayout {
                     Layout.fillWidth: true
                     Ink {
-                        text: Theme.stateText(card.task.state) + (card.showProgress ? " " + Math.floor(100 * Theme.percent(card.task.progress)) + "%" : "")
+                        text: (card.task.smallFallback && Theme.running(card.task.state) ? "备用通道" : Theme.offerText(card.task) || Theme.stateText(card.task.state)) + (card.showProgress ? " " + Math.floor(100 * Theme.percent(card.task.progress)) + "%" : "")
+                        Layout.minimumWidth: 1
+                        wrapMode: Text.Wrap
                         color: card.task.state === "failed" ? Theme.bad : Theme.accent
                         font.pixelSize: 12
                     }
                     Ink {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 1
                         horizontalAlignment: Text.AlignRight
                         elide: Text.ElideMiddle
                         text: (card.showProgress && card.task.doneText ? card.task.doneText + " / " : "") + (card.task.sizeText || "") + (card.task.speedText && Theme.running(card.task.state) ? " · " + card.task.speedText : "")
                         color: Theme.muted; font.pixelSize: 12
                     }
+                    OfferActions { task: card.task }
                 }
                 Ink {
                     visible: !!card.task.error

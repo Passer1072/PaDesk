@@ -78,6 +78,8 @@ struct Sample {
 };
 Sample sample(const QJsonObject &cmd) {
     const auto name=cmd["sample"].toString();
+    if (name=="small-win") return {"fixture-small-win.bin",219000};
+    if (name=="small-web") return {"fixture-small-web.bin",938000};
     static const QRegularExpression allowed(QStringLiteral(
         R"(\A(?:oneway|win|web|interrupted|revoked-win|revoked-web)\z)"));
     check(allowed.match(name).hasMatch(),"sample");
@@ -135,7 +137,7 @@ void isolatedSession(const QString &base) {
             const auto d=desk.selectedDevice();
             check(!d["mine"].toBool() && !d["directAllowed"].toBool() &&
                   !d["directRequested"].toBool() && !d["pending"].toBool(),"initial-privacy");
-            writeResult({{"ok",true},{"device",desk.deviceId()},{"peer",peer}});
+            writeResult({{"ok",true},{"device",desk.deviceId()},{"peer",peer},{"offers",desk.transferOffers()}});
             continue;
         }
         check(isId(peer) && desk.authenticated() && desk.selectedDevice()["id"]==peer,"active-peer");
@@ -160,12 +162,24 @@ void isolatedSession(const QString &base) {
                   file.flush(),"synthetic-source");
             file.close();
             desk.sendFilesTo({QUrl::fromLocalFile(path)},peer);
-            waitFor([&]{return lookup(desk.transfers(),item.name)["state"]=="hosted";},"hosted",30000);
+            waitFor([&]{
+                const auto t=lookup(desk.transfers(),item.name);
+                return desk.transferOffers() ? t["state"]=="waiting" && t["canCloud"].toBool() : t["state"]=="hosted";
+            },"announcement",30000);
             const auto row=lookup(desk.transfers(),item.name);
             const auto tid=row["id"].toString();
             check(isId(tid) && row["deviceId"]==peer && row["size"].toLongLong()==item.size,"archive-size");
             writeResult({{"ok",true},{"tid",tid},{"mid",row["messageId"].toString()},
                          {"hash",QString::fromLatin1(sha256(data).toHex())}});
+        } else if (op=="hosted") {
+            check(desk.transferOffers() && used.contains(item.name),"not-sent");
+            waitFor([&]{
+                const auto t=lookup(desk.transfers(),item.name);
+                return t["state"]=="hosted" && t["delivered"].toBool();
+            },"verified-and-hosted",45000);
+            check(!desk.selectedDevice()["directAllowed"].toBool() &&
+                  !desk.selectedDevice()["directRequested"].toBool(),"privacy");
+            writeResult({{"ok",true},{"delivered",true}});
         } else if (op=="wait-file" || op=="receive") {
             check(!used.contains(item.name),"duplicate-download");
             waitFor([&]{return !lookup(desk.messages(),item.name).isEmpty();},"incoming",30000);

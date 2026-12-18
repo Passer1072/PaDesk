@@ -13,6 +13,6 @@ Linux 发行包还使用 [ICU 73.2](https://github.com/unicode-org/icu/releases/
 
 WebRTC 所用依赖的许可包括 [plog](plog-MIT.txt)、 [libjuice](libjuice.txt)、[libsrtp](libsrtp.txt)、[OpenSSL](OpenSSL.txt) 及 [usrsctp](usrsctp.txt)。SQLite 的[公开说明](https://sqlite.org/copyright.html)随 Qt SQLite 插件一并适用。
 
-Qt、FFmpeg 等共享库按平台使用独立的动态文件。保留原文件副本后，可在测试目录中用同一架构及兼容 ABI 的构建替换相应库。PaDesk 不限制为调试这些库的修改而进行的逆向工程。在 [v0.2.4 发布页面](https://github.com/Passer1072/PaDesk/releases/tag/v0.2.4) 可取得客户端对应版本源码和第三方源码包。PaDesk 构建和替换说明见 [桌面端文档](https://github.com/Passer1072/PaDesk/blob/v0.2.4/desktop/README.md)。
+Qt、FFmpeg 等共享库按平台使用独立的动态文件。保留原文件副本后，可在测试目录中用同一架构及兼容 ABI 的构建替换相应库。PaDesk 不限制为调试这些库的修改而进行的逆向工程。请在同版本的发行目录或 [PaDesk 发布页面](https://github.com/Passer1072/PaDesk/releases) 取得客户端源码和第三方源码包。PaDesk 构建和替换说明见对应源码中的 `desktop/README.md`。
 
 Windows 使用操作系统提供的 D3D11、DXGI、Media Foundation 和凭据保护服务。随附的 Microsoft Visual C++ 运行库、DXCompiler 和 DXIL 依其各自条款提供。Linux 使用系统和 Qt 运行时提供的图形、声音及 TLS 库。

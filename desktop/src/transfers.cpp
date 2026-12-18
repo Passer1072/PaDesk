@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QMimeDatabase>
 #include <QRandomGenerator>
 #include <QStorageInfo>
 #include <algorithm>
@@ -18,7 +19,21 @@ QString displayTime(qint64 timestamp) {
 }
 QString transferPath(const QString &id) { return "/transfers/" + id; }
 bool runningState(const QString &state) { return state == "uploading" || state == "downloading"; }
-bool complete(const QString &state) { return state == "hosted" || state == "saved" || state == "deleted"; }
+bool complete(const QString &state) { return state == "hosted" || state == "saved" || state == "deleted" ||
+    state == "delivered" || state == "declined" || state == "canceled"; }
+bool videoSource(const Job &job) {
+    static const QSet<QString> video{"mp4","mov","mkv","webm","avi","mpg","mpeg","m4v","m2v","ts","mts","m2ts",
+        "h264","h265","hevc","av1","flv","f4v","vob","3gp","3g2","asf","wmv","rm","rmvb","mxf","ogv","divx","m3u8"};
+    const QMimeDatabase db;
+    auto isVideo = [&db](const QString &path) {
+        return video.contains(QFileInfo(path).suffix().toLower()) ||
+               db.mimeTypeForFile(path,QMimeDatabase::MatchExtension).name().startsWith("video/");
+    };
+    if (job.kind == "video" || isVideo(job.name)) return true;
+    for (const auto &entry : job.manifest.entries)
+        if (!entry.dir && isVideo(entry.path)) return true;
+    return false;
+}
 } // namespace
 
 QJsonObject Job::toJson() const {
@@ -26,7 +41,8 @@ QJsonObject Job::toJson() const {
             {"state", state}, {"source", source}, {"destination", destination}, {"error", error},
             {"fileName", name}, {"localPath", localPath}, {"kind", kind}, {"size", size},
             {"done", done}, {"created", created}, {"committed", committed}, {"reserved", reserved}, {"drive", drive},
-            {"sender", sender}, {"recipient", recipient}};
+            {"sender", sender}, {"recipient", recipient}, {"offer",offer}, {"announced",announced},
+            {"delivered",delivered}, {"receiptPending",receiptPending}};
 }
 Task Job::fromJson(const QJsonObject &v) {
     auto job = std::make_shared<Job>();
@@ -49,6 +65,10 @@ Task Job::fromJson(const QJsonObject &v) {
     job->drive = v["drive"].toBool();
     job->sender = v["sender"].toString();
     job->recipient = v["recipient"].toString();
+    job->offer = !job->drive && v["offer"].toBool();
+    job->announced = job->offer && v["announced"].toBool();
+    job->delivered = job->offer && v["delivered"].toBool();
+    job->receiptPending = job->offer && v["receiptPending"].toBool();
     if (!isId(job->id) || !isId(job->peer) || !isId(job->message) ||
         (job->direction != "upload" && job->direction != "download")) return {};
     return job;
@@ -66,31 +86,59 @@ bool Desk::current(const Task &job, const Files::Stop &stop) const {
         m_tasks.value(job->id) == job && jobAllowed(job);
 }
 void Desk::persist(const Task &job) {
-    if (!m_store.put("task", job->id, job->toJson(), job->peer, job->created)) {
+    // The latest forty transfers are display history. An older pending
+    // invitation must still be reachable after restart, independent of age.
+    const bool index = job->offer && (!complete(job->state) || job->receiptPending);
+    if ((index && !job->offerIndexed && !m_store.put("pending-offer",job->id,{{"id",job->id}},job->peer,job->created)) ||
+        !m_store.put("task", job->id, job->toJson(), job->peer, job->created)) {
         if (job->stop) job->stop->store(true);
         job->state = "failed"; job->active = false; job->error = m_store.lastError();
         fail(job->error);
+    } else if (index != job->offerIndexed) {
+        if (!index) m_store.erase("pending-offer",job->id);
+        job->offerIndexed = index;
     }
     if (!m_render.isActive()) m_render.start();
 }
 void Desk::restoreJobs() {
-    for (const auto &v : m_store.list("task", {}, 40)) {
+    auto rows = m_store.list("task",{},40);
+    QSet<QString> included, indexed;
+    for (const auto &v : std::as_const(rows)) included.insert(v["id"].toString());
+    for (const auto &v : m_store.list("pending-offer",{},-1)) {
+        const auto id = v["id"].toString();
+        if (!isId(id)) continue;
+        indexed.insert(id);
+        if (!included.contains(id)) rows.append(m_store.get("task",id));
+    }
+    for (const auto &v : std::as_const(rows)) {
         const auto job = Job::fromJson(v);
         if (!job || m_tasks.contains(job->id)) continue;
+        job->offerIndexed = indexed.contains(job->id);
+        if (job->offer && job->parked() && job->direction == "upload") {
+            // Re-read the encrypted snapshot and current consent, never a
+            // cached authorization or the in-memory peer state.
+            job->state = "uploading";
+        } else if ((job->direction=="upload" && runningState(job->state)) ||
+                   (job->offer && job->direction=="download" && (runningState(job->state) || job->parked()))) {
+            job->state="paused";
+            m_store.put("task",job->id,job->toJson(),job->peer,job->created);
+        }
         m_tasks.insert(job->id, job);
         m_order.append(job->id);
     }
     renderTransfers(); renderMessages();
 }
-void Desk::startUpload(const QString &peer, const QString &path, const QString &kind, bool standalone) {
+bool Desk::startUpload(const QString &peer, const QString &path, const QString &kind, bool standalone) {
+    const auto reject = [this](const QString &reason) { fail(reason); return false; };
     if (!m_authenticated || (standalone ? peer != m_deviceId : !validPeer(peer)))
-        return fail(QStringLiteral("请选择接收设备。"));
-    if (!m_driveReady) return fail(m_driveStatus.isEmpty() ? QStringLiteral("云盘密钥同步中，请稍后再试。") : m_driveStatus);
+        return reject(QStringLiteral("请选择接收设备。"));
+    if (!m_driveReady) return reject(m_driveStatus.isEmpty() ? QStringLiteral("云盘密钥同步中，请稍后再试。") : m_driveStatus);
     const QFileInfo source(path);
-    if (!Files::safeSource(path)) return fail(QStringLiteral("无法读取该项目，链接及特殊文件不受支持。"));
+    if (!Files::safeSource(path)) return reject(QStringLiteral("无法读取该项目，链接及特殊文件不受支持。"));
     auto job = std::make_shared<Job>();
     job->id = newId(); job->message = standalone ? job->id : newId(); job->peer = peer; job->direction = "upload";
     job->drive = standalone; job->sender = m_deviceId; job->recipient = peer;
+    job->offer = !standalone && m_transferOffers;
     job->state = "uploading"; job->source = source.absoluteFilePath(); job->name = source.fileName();
     job->kind = kind.isEmpty() ? Files::fileKind(path, source.isDir()) : kind;
     job->size = source.isFile() ? source.size() : 0;
@@ -99,11 +147,12 @@ void Desk::startUpload(const QString &peer, const QString &path, const QString &
         {"text", ""}, {"created", job->created}, {"time", displayTime(job->created)}, {"state", job->state},
         {"fileName", job->name}, {"size", job->size}, {"transferId", job->id}, {"localPath", ""},
         {"replyTo", ""}, {"replyText", ""}, {"read", false}, {"retracted", false}};
-    if (!standalone && !saveMessage(card)) return fail(m_store.lastError());
+    if (!standalone && !saveMessage(card)) return reject(m_store.lastError());
     m_tasks.insert(job->id, job);
     m_order.prepend(job->id);
     persist(job);
     schedule();
+    return job->state!="failed";
 }
 void Desk::download(const QString &messageId) {
     const auto card = m_store.get("message", messageId);
@@ -112,7 +161,7 @@ void Desk::download(const QString &messageId) {
         return fail(QStringLiteral("此附件不可下载。"));
     const auto previous = m_tasks.value(id);
     if (previous && previous->message == messageId) {
-        if (previous->active) return;
+        if (previous->active || previous->parked() || (previous->direction == "upload" && !complete(previous->state))) return;
         if (previous->direction == "download" && (previous->state == "paused" || previous->state == "failed"))
             return resumeTransfer(id);
         if (previous->state == "saved" && QFileInfo::exists(previous->localPath)) return revealFile(messageId);
@@ -122,6 +171,11 @@ void Desk::download(const QString &messageId) {
     auto job = std::make_shared<Job>();
     job->id = id; job->message = messageId; job->peer = peer;
     job->state = "downloading"; job->direction = "download"; job->kind = card["type"].toString();
+    const bool mine = card["mine"].toBool();
+    job->sender = card["sender"].toString(mine ? m_deviceId : peer);
+    job->recipient = card["recipient"].toString(mine ? peer : m_deviceId);
+    job->offer = m_transferOffers || card.contains("offerStage");
+    job->announced = card.contains("offerStage");
     job->destination = m_downloadDir; job->name = card["fileName"].toString();
     job->size = card["size"].toInteger(); job->created = QDateTime::currentSecsSinceEpoch();
     m_tasks.insert(id, job); m_order.removeAll(id); m_order.prepend(id);
@@ -139,11 +193,12 @@ void Desk::schedule() {
     }
 }
 void Desk::startTask(const Task &job) {
+    job->smallFallback = false;
     job->active = true; job->error.clear(); job->next = 0;
     job->blocks = 0; job->deferredFailure.clear(); job->waiting = false;
     job->stop = std::make_shared<std::atomic_bool>(false);
     const auto stop = job->stop;
-    if (!job->manifest.entries.isEmpty()) return handshake(job);
+    if (!job->manifest.entries.isEmpty()) return routeTask(job);
     const bool upload = job->direction == "upload";
     const auto stored = upload ? m_store.get("snapshot", job->id) : m_store.get(job->drive ? "drive-detail" : "detail", job->message);
     worker([stored, upload, source = job->source, id = job->id, stop] {
@@ -168,7 +223,7 @@ void Desk::startTask(const Task &job) {
             }
         }
         persist(job);
-        if (current(job, stop)) handshake(job);
+        if (current(job, stop)) routeTask(job);
     });
 }
 void Desk::handshake(const Task &job) {
@@ -176,15 +231,29 @@ void Desk::handshake(const Task &job) {
     const auto stop = job->stop;
     auto receive = [this, job, stop, upload](Response response) {
         if (!current(job, stop)) return;
-        if (!response.ok()) { quotaError(response); return transferError(job, response.error, response.retryable()); }
+        if (!response.ok()) {
+            if (upload && job->offer && response.status == 409 && !job->reserved &&
+                response.json["error"].toString().contains("quota")) {
+                job->canCloud=false; job->active=false; job->state="waiting";
+                persist(job); schedule(); return;
+            }
+            quotaError(response); return transferError(job, response.error, response.retryable());
+        }
         const auto info = response.json;
         const auto state = info["state"].toString();
-        const bool mine = upload || m_store.get("message", job->message)["mine"].toBool();
-        const auto from = job->drive ? job->sender : (mine ? m_deviceId : job->peer);
-        const auto to = job->drive ? job->recipient : (mine ? job->peer : m_deviceId);
+        const auto card = upload || job->drive ? QJsonObject{} : m_store.get("message", job->message);
+        const bool mine = upload || card["mine"].toBool();
+        // A synced message retains the original transfer endpoints. A sibling
+        // can use its own archive grant, never the original device's RTC vote.
+        const auto from = job->drive ? job->sender : card["sender"].toString(mine ? m_deviceId : job->peer);
+        const auto to = job->drive ? job->recipient : card["recipient"].toString(mine ? job->peer : m_deviceId);
+        if (!upload && !job->drive && (card["transferId"] != job->id || card["peer"] != job->peer ||
+            card["retracted"].toBool() || (mine ? to : from) != job->peer || !isId(from) || !isId(to)))
+            return transferError(job, QStringLiteral("原消息与下载任务不匹配。"));
         if (info["id"] != job->id || info["size"].toInteger(-1) != job->size ||
             info["chunk_size"].toInteger() != Files::chunkSize || info["chunks"].toInt(-1) != job->manifest.count() ||
             info["from"] != from || info["to"] != to ||
+            (job->offer && info["message_id"] != job->message) ||
             (state != "committed" && !(upload && state == "uploading")))
             return transferError(job, QStringLiteral("核心的文件记录与本机清单不一致，或文件已删除。"));
         job->received.clear(); job->done = 0; job->next = 0;
@@ -200,12 +269,18 @@ void Desk::handshake(const Task &job) {
             }
             job->speedBase = job->done; job->watch.start();
             nextChunk(job);
-        } else {
-#ifdef PADESK_HAS_RTC
-            if (!mine) m_relay->prepare(*job);
-#endif
-            const auto cache = cachePath(job->id);
-            worker([manifest = job->manifest, cache, stop] { return Files::available(manifest, cache, stop); },
+        } else receiveBlocks(job);
+    };
+    if (upload)
+        m_api.post("/transfers", {{"id", job->id}, {"to", job->peer}, {"size", job->size}}, std::move(receive));
+    else
+        m_api.get(transferPath(job->id), std::move(receive));
+}
+void Desk::receiveBlocks(const Task &job) {
+    const auto stop = job->stop;
+    const auto cache = cachePath(job->id);
+    job->received.clear(); job->done = 0; job->next = 0;
+    worker([manifest = job->manifest, cache, stop] { return Files::available(manifest, cache, stop); },
                 [this, job, stop](Result<QList<int>> ready) {
                 if (!current(job, stop)) return;
                 if (!ready) return transferError(job, ready.error);
@@ -217,20 +292,19 @@ void Desk::handshake(const Task &job) {
                 if (disk.isValid() && disk.bytesAvailable() >= 0 && disk.bytesAvailable() < job->size - job->done)
                     return transferError(job, QStringLiteral("本机加密缓存空间不足，清理后可以续传。"));
                 job->speedBase = job->done; job->watch.start();
+#ifdef PADESK_HAS_RTC
+                if (!job->drive && (!job->offer || job->direct) &&
+                    job->recipient == m_deviceId && job->received.size() < job->manifest.count())
+                    m_relay->prepare(*job);
+#endif
                 nextChunk(job);
             });
-        }
-    };
-    if (upload)
-        m_api.post("/transfers", {{"id", job->id}, {"to", job->peer}, {"size", job->size}}, std::move(receive));
-    else
-        m_api.get(transferPath(job->id), std::move(receive));
 }
 void Desk::nextChunk(const Task &job) {
     if (!current(job, job->stop) || !job->deferredFailure.isEmpty()) return;
     // Two independent blocks overlap network I/O, encryption and disk. A
     // live remote session has priority over bulk traffic on shared uplinks.
-    const int window = m_remote->state() == "idle" ? 2 : 1;
+    const int window = !job->direct && m_remote->state() == "idle" ? 2 : 1;
     if (job->blocks >= window) return;
     const auto stop = job->stop;
     while (job->received.contains(job->next)) ++job->next;
@@ -279,14 +353,16 @@ void Desk::nextChunk(const Task &job) {
             auto result = Files::readEncrypted(manifest, source, index, stop);
             const auto hash = result ? sha256(result.value).toHex() : QByteArray{};
             return std::make_pair(std::move(result), hash);
-        }, [this, job, stop, advance, chunkPath](const auto &result) {
+        }, [this, job, stop, advance, chunkPath, index](const auto &result) {
             if (!current(job, stop)) return;
             if (!result.first) return transferError(job, result.first.error);
             m_api.fetchChunk("PUT", chunkPath, result.first.value, result.second,
-                [this, job, stop, advance](Response r) {
+                [this, job, stop, advance, index, box=result.first.value, sha=result.second](Response response) {
+                  archiveResult(job, stop, index, std::move(response), box, sha, [this, job, stop, advance](Response r) {
                     if (!current(job, stop)) return;
                     if (!r.ok()) { quotaError(r); return transferError(job, r.error, r.retryable() || (r.status == 409 && job->retries < 3 && !r.json["error"].toString().contains("quota"))); }
                     advance();
+                  });
                 });
         });
     } else {
@@ -296,12 +372,33 @@ void Desk::nextChunk(const Task &job) {
         nextChunk(job);
 }
 
+void Desk::archiveResult(const Task &job, const Files::Stop &stop, int index, Response response,
+                         const QByteArray &box, const QByteArray &sha, Api::Callback done) {
+    if (!current(job,stop)) return;
+    // Switch only on a transport outage, never a server refusal, invalid frame,
+    // digest failure or an ambiguous PUT. The fallback has no offset/range API.
+    if (!response.noRtcRoute || response.status != 0 || !m_smallFileEnabled || job->smallFallback ||
+        index != 0 || job->size <= 0 || job->size > 2000000 || job->manifest.size != job->size ||
+        job->manifest.id != job->id || job->manifest.count() != 1 || job->manifest.entries.isEmpty() ||
+        (job->direction == "upload" ? box.size() != job->size + 40 || !job->reserved :
+                                      !box.isEmpty() || !job->committed) || videoSource(*job))
+        return done(std::move(response));
+    job->smallFallback = true;
+    renderTransfers();
+    if (!current(job,stop)) return;
+    m_api.fallbackFile(job->id,job->size,box,sha,std::move(done));
+}
+
 void Desk::downloadChunk(const Task &job, const Files::Stop &stop, int index,
                          std::function<void()> advance, bool archiveOnly) {
     if (!current(job, stop)) return;
     auto handle = [this, job, stop, advance, index](Response response, bool direct) {
         if (!current(job, stop)) return;
         if (!response.ok()) {
+            if (direct && job->offer) {
+                if (response.status == 0 && response.noRtcRoute) return directFailure(job);
+                return transferError(job, response.error.isEmpty() ? QStringLiteral("直连授权或文件校验失败。") : response.error);
+            }
             if (direct) return downloadChunk(job, stop, index, advance, true);
             return transferError(job, response.error, response.retryable());
         }
@@ -312,10 +409,7 @@ void Desk::downloadChunk(const Task &job, const Files::Stop &stop, int index,
             if (!current(job, stop)) return;
             if (!error.isEmpty()) {
 #ifdef PADESK_HAS_RTC
-                if (direct) {
-                    m_relay->stopDownload(job->id);
-                    return downloadChunk(job, stop, index, advance, true);
-                }
+                if (direct) m_relay->stopDownload(job->id);
 #endif
                 return transferError(job, error);
             }
@@ -324,21 +418,32 @@ void Desk::downloadChunk(const Task &job, const Files::Stop &stop, int index,
         });
     };
 #ifdef PADESK_HAS_RTC
-    // Never wait for peer setup on the first block. Once the direct link is
-    // open, only a successful AEAD-verified block is counted as direct traffic.
+    // Single-block attachments have no later block on which to switch routes.
+    // Give a consented peer a short head start. Large files overlap startup
+    // with archive I/O and keep the second route available for recovery.
     auto peer = [handle](Response r) { handle(std::move(r), true); };
-    if (!archiveOnly && job->done > 0 && m_relay->fetch(*job, index, peer)) return;
+    if (job->direct && m_relay->fetch(*job,index,peer,7000)) return;
+    if (!job->offer && !archiveOnly && (job->done > 0 || job->manifest.count()==1) &&
+        m_relay->fetch(*job,index,peer,job->manifest.count()==1 ? 700 : 0)) return;
 #else
     Q_UNUSED(archiveOnly);
 #endif
+    if (job->direct) return directFailure(job);
     const auto path = transferPath(job->id) + "/chunks/" + QString::number(index);
     m_api.fetchChunk("GET", path, {}, {}, [=, this](Response response) {
         if (!current(job, stop)) return;
+        auto archive = [this,job,stop,index,handle](Response r) {
+            archiveResult(job,stop,index,std::move(r),{},{},[handle](Response answer) { handle(std::move(answer),false); });
+        };
 #ifdef PADESK_HAS_RTC
-        if (!archiveOnly && !response.ok() && (response.noRtcRoute || response.retryable()) &&
-            m_relay->fetch(*job, index, peer)) return;
+        if (!job->offer && !response.ok() && response.status != 401 && response.status != 403 && (response.noRtcRoute || response.retryable()) &&
+            m_relay->fetch(*job,index,[handle,response,archive](Response direct) mutable {
+                if (direct.ok()) handle(std::move(direct),true);
+                else if (direct.noRtcRoute && direct.status==0) archive(std::move(response));
+                else handle(std::move(direct),false);
+            },4000)) return;
 #endif
-        handle(std::move(response), false);
+        archive(std::move(response));
     });
 }
 void Desk::finishUpload(const Task &job) {
@@ -347,7 +452,7 @@ void Desk::finishUpload(const Task &job) {
 }
 void Desk::submitChatAttachment(const Task &job) {
 #ifdef PADESK_HAS_RTC
-    m_relay->remember(*job);
+    if (!job->offer) m_relay->remember(*job);
 #endif
     const auto wire = m_store.get("outbox", job->message);
     if (!wire.isEmpty()) return submitMessage(job->message);
@@ -367,6 +472,8 @@ void Desk::finishDownload(const Task &job) {
         if (!current(job, stop)) return;
         if (!result) return transferError(job, result.error);
         job->state = "saved"; job->localPath = result.value; job->active = false; job->speed = 0;
+        job->direct = false;
+        job->receiptPending = job->offer && job->recipient == m_deviceId && !job->delivered;
         auto card = job->drive ? m_store.get("drive-card", job->id) : m_store.get("message", job->message);
         if (!card.isEmpty()) {
             card["localPath"] = result.value; card["state"] = "saved";
@@ -374,6 +481,7 @@ void Desk::finishDownload(const Task &job) {
             else saveMessage(card);
         }
         persist(job);
+        if (job->receiptPending) acknowledgeOffer(job);
         const int count = job->manifest.count();
         job->manifest = {};
         worker([cache, count] { Files::cleanCache(cache, count); return true; }, [](bool) {});
@@ -422,11 +530,13 @@ void Desk::transferError(const Task &job, const QString &error, bool retry) {
 }
 void Desk::pauseTransfer(const QString &id) {
     const auto job = m_tasks.value(id);
-    if (!job || !runningState(job->state) || m_sending.contains(job->message)) return;
+    if (!job || (!runningState(job->state) && !job->parked()) ||
+        (!job->offer && m_sending.contains(job->message))) return;
     if (job->stop) job->stop->store(true);
 #ifdef PADESK_HAS_RTC
-    m_relay->stopDownload(id);
+    m_relay->withdrawn(job->message);
 #endif
+    job->checking = false; job->direct = false; job->immediate = false;
     job->waiting = false;
     job->active = false; job->state = "paused"; job->speed = 0;
     job->manifest = {};
@@ -446,8 +556,9 @@ void Desk::cancelTransfer(const QString &id) {
     if (!job || !isId(id) || complete(job->state) || m_sending.contains(job->message)) return;
     if (job->stop) job->stop->store(true);
 #ifdef PADESK_HAS_RTC
-    m_relay->stopDownload(id);
+    m_relay->withdrawn(job->message);
 #endif
+    job->checking = false; job->direct = false;
     job->waiting = false;
     job->state = "canceled"; job->active = false; job->speed = 0; job->error.clear();
     m_store.erase("outbox", job->message);
@@ -455,20 +566,26 @@ void Desk::cancelTransfer(const QString &id) {
     m_store.erase("pending-entry", job->id);
     m_store.erase("drive-detail", job->id);
     if (job->direction == "upload") {
-        m_api.remove(transferPath(id), [this, job](Response r) {
+        auto canceled = [this, job](Response r) {
             if (!r.ok() && r.status != 404) {
                 job->error = QStringLiteral("本机任务已取消，核心占用需要重新清理。");
                 persist(job);
                 fail(job->error);
             }
             refreshLibrary();
-        });
+        };
+        if (job->offer && !job->reserved && !job->committed)
+            m_api.post(transferPath(id)+"/offer/cancel", {}, std::move(canceled));
+        else m_api.remove(transferPath(id), std::move(canceled));
     } else {
+        if (job->offer && job->recipient == m_deviceId && !job->committed && !job->delivered)
+            m_api.post(transferPath(id)+"/offer/decline", {}, [](Response){});
         const auto cache = cachePath(id);
         const auto count = static_cast<int>((job->size + Files::chunkSize - 1) / Files::chunkSize);
         worker([cache, count] { Files::cleanCache(cache, count); return true; }, [](bool) {});
         // Canceling a local download must not revoke the sender's hosted copy.
         m_tasks.remove(id); m_order.removeAll(id); m_store.erase("task", id);
+        m_store.erase("pending-offer",id);
         renderTransfers(); renderMessages(); schedule();
         return;
     }
@@ -487,7 +604,9 @@ void Desk::renderTransfers() {
             {"deviceName", job->drive ? QStringLiteral("私人云盘") : m_peers.value(job->peer)["name"].toString()}, {"direction", job->direction},
             {"fileName", job->name}, {"size", job->size}, {"sizeText", Files::prettySize(job->size)},
             {"done", job->done}, {"doneText", Files::prettySize(job->done)}, {"state", job->state},
-            {"directBytes", job->directBytes},
+            {"directBytes", job->directBytes}, {"smallFallback",job->smallFallback},
+            {"offer",job->offer}, {"offerKnown",job->offerKnown}, {"canCloud",job->canCloud}, {"peerOnline",job->peerOnline},
+            {"delivered",job->delivered}, {"direct",job->direct},
             {"progress", job->size > 0 ? double(job->done) / double(job->size) : (complete(job->state) ? 1.0 : 0.0)},
             {"error", job->error}, {"time", displayTime(job->created)}, {"localPath", job->localPath},
             {"speedText", job->speed > 0 ? Files::prettySize(qint64(job->speed)) + "/s" : QString{}},

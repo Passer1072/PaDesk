@@ -23,6 +23,25 @@ void close(Client &a) {
     a.esc();
     await([&]{ return !a.find("driveList") && a.desk.library().empty(); }, "drive released");
 }
+// The 0.2.8 cloud reserves part of every account for encrypted messages.
+// Exercise the real controls before the historical exact-file-cap tests.
+void allSpaceForFiles(Client &a) {
+    check(a.desk.historySync() && a.desk.usedBytes()==0 && a.desk.reservedBytes()==0,
+          "expected empty history-enabled drive");
+    const auto cap=qMin<qint64>(a.desk.quotaBytes()/3,500000000);
+    check(a.desk.storage().value("chat_quota_bytes").toLongLong()==cap &&
+          a.desk.availableBytes()==a.desk.quotaBytes()-cap,"initial account reservation");
+    a.tapToShow("openStorage","chatLimit");
+    a.edit("chatLimit","0");
+    a.tapToShow("applyChatLimit","confirmAccept");
+    check(a.text("confirmAccept")=="确认调整","unexpected history adjustment prompt");
+    a.click("confirmAccept");
+    await([&]{return a.desk.storage().value("chat_custom").toBool() &&
+                     a.desk.storage().value("chat_quota_bytes").toLongLong()==0 &&
+                     a.desk.availableBytes()==a.desk.quotaBytes() && !a.desk.storageBusy();},"reserve released for files");
+    a.esc();
+    await([&]{return !a.find("chatLimit") && a.inView("driveList") && !a.desk.loadingLibrary();},"back to drive");
+}
 void submit(Client &a, const QList<QUrl> &items) {
     check(a.drop(items, "driveDropArea"), "file drop on drive");
     check(a.text("confirmAccept") == "上传", "drive upload confirmation");
@@ -87,11 +106,18 @@ void scopeRestored(Client &a) {
           "menu cancel should return to the drive");
 }
 QStringList visibleRows(Client &a, const QString &test, bool marking = false) {
+    // Let ListView finish laying out reused delegates. Check the exact frame
+    // stored as evidence, never a second grab during a subsequent update.
+    a.nextFrame("drive-" + test);
+    const auto img = a.shot("drive-" + test);
     const auto list = a.item("driveList");
     const auto box = scene(list);
-    a.shot("drive-" + test);
-    const auto img = a.w->grabWindow();
     a.fits("driveList");
+    if (a.desk.historySync()) {
+        for (auto name : {"historyUsage","historyUsageHelp","openStorage"}) a.fits(name);
+        check(a.text("historyUsage")=="聊天记录 "+a.desk.historyText() &&
+              !a.item("historyUsage")->property("truncated").toBool(), "missing chat usage or truncated label");
+    }
     for (auto name : {"quickCleanup", "quickCleanupHelp", "cleanupOptions", "driveFilter_0",
                       "driveFilter_1", "driveFilter_2", "driveFilter_3", "selectLoaded"}) a.fits(name);
     if (!marking || a.find("findLibraryFile")) {

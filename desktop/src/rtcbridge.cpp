@@ -202,7 +202,7 @@ void RtcBridge::gathered(bool complete) {
         QJsonObject offer{{"type", "offer"}, {"sdp", sdp}};
         const bool fast = !m_legacy;
         if (fast) offer.insert("trickle",true);
-        if (sdp.isEmpty() || compact(offer).size() > 65536) return abortChannel(noRoute);
+        if (sdp.isEmpty() || compact(offer).size() > 65536) return abortChannel(badFrame,400);
         m_session->offeredComplete = m_session->complete;
         m_session->signaled = true;
         const std::weak_ptr<Session> weak = m_session;
@@ -218,7 +218,8 @@ void RtcBridge::gathered(bool complete) {
                     self->gathered(false);
                     return;
                 }
-                const int status = response.status == 401 || response.status == 403 ? response.status : 0;
+                const int status = response.status == 408 || response.status == 502 ||
+                    response.status == 503 || response.status == 504 ? 0 : response.status;
                 return self->abortChannel(status ? response.error : noRoute, status);
             }
             const auto sdp = Network::filterCandidates(response.json["sdp"].toString(),self->m_loopback);
@@ -242,7 +243,7 @@ void RtcBridge::gathered(bool complete) {
                 session->peer->setRemoteDescription(std::move(answer));
                 self->finishIce();
             } catch (const std::exception &) {
-                self->abortChannel(noRoute);
+                self->abortChannel(badFrame,400);
             }
         });
     } catch (const std::exception &) { abortChannel(noRoute); }
@@ -283,7 +284,7 @@ void RtcBridge::finishIce() {
                     if (remote && remote->hasCandidate(candidate)) continue;
                     session->peer->addRemoteCandidate(std::move(candidate));
                 }
-            } catch (const std::exception &) { self->abortChannel(noRoute); }
+            } catch (const std::exception &) { self->abortChannel(badFrame,400); }
         });
     } catch (const std::exception &) { abortChannel(noRoute); }
 }
@@ -360,7 +361,9 @@ void RtcBridge::abortChannel(const QString &reason, int status) {
         Response reply;
         reply.status = status;
         reply.error = reason;
-        reply.noRtcRoute = !operation.headerSent && status == 0;
+        // An interrupted GET can safely switch transports. An ambiguous PUT
+        // must first reconcile the server's received bitmap.
+        reply.noRtcRoute = (!operation.headerSent || operation.method == "GET") && status == 0;
         operation.done(std::move(reply));
     }
 }
