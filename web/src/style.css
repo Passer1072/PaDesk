@@ -528,4 +528,31 @@ progress::-moz-progress-bar{background:var(--accent)}
   .quotaRange{font-size:13px}
   .poolStats .quotaLine{line-height:1.35}
 }
-
+.pendingFile .pendingBody{padding:12px 14px;display:flex;flex-direction:column;gap:9px}
+.pendingTop,.pendingFooter{display:flex;gap:10px;align-items:center}
+.pendingTop>.iconBtn{margin-right:-7px}
+.pendingName{display:-webkit-box;overflow:hidden;overflow-wrap:anywhere;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:1.42;unicode-bidi:plaintext}
+.pendingTop .muted{margin-top:2px;font-size:13px}
+.pendingFooter{justify-content:space-between;flex-wrap:wrap}
+.pendingStatus,.pendingCount{color:var(--accent);font-size:13px}
+.pendingStatus{text-wrap:balance;overflow-wrap:anywhere;flex:1 1 115px}
+.pendingCount{padding:4px 9px;min-height:32px;min-width:0;flex:none;background:var(--chip);margin-inline:4px}
+.pendingCount.needsRetry,.needsRetry .pendingStatus{color:var(--bad)}
+.pendingRetry{min-height:34px;padding:5px 9px;font-size:13px;gap:5px;color:var(--accent);background:var(--chip)}
+.pendingRetry svg{width:16px;height:16px}
+.pendingBar{display:block;width:100%;height:5px;border:none;border-radius:9px;overflow:hidden;color:var(--accent);background:var(--line)}
+.pendingBar::-webkit-progress-bar{background:var(--line)}
+.pendingBar::-webkit-progress-value{background:var(--accent)}
+.pendingBar::-moz-progress-bar{background:var(--accent)}
+@container conversation (max-width:440px){
+  .pendingFile .pendingBody{padding:9px 11px}
+  .pendingTop,.pendingFooter{gap:6px}
+  .tools .pendingCount:not([hidden])~.back{display:none}
+  .tools:has(.minimized) .pendingCount{display:none}
+}
+@container conversation (max-width:365px){
+  .pendingFooter{gap:4px}
+  .pendingRetry{padding-inline:6px}
+  .pendingCount{padding-inline:5px;margin-inline:0;font-size:12px}
+  .tools:has(.pendingCount:not([hidden])) .iconBtn{width:clamp(32px,10cqw,38px)}
+}

@@ -12,25 +12,97 @@ import {humanSize,validId,type Device} from './types'
 import {validate,type Job} from './files'
 import type {DriveScope,DriveDetail,DriveItem,DrivePage} from './drive'
 
-export const jobText=(j:Job)=>{
+const progressBytes=(j:Job)=>Math.min(j.size,j.done+(j.inFlight??0))
+const progressText=(j:Job)=>{
+  if(j.stop)return '正在暂停'
   if(j.phase==='waiting')return '已排队'
-  if(j.phase==='failed')return j.reason||'未完成'
-  if(j.phase==='paused')return '已暂停'
-  if(j.phase==='done')return j.mode==='up'?'已归档':j.directBytes?'已校验 · 设备直传 '+humanSize(j.directBytes):'已校验'
-  const percent=j.size?Math.floor(100*j.done/j.size):0
-  return (j.stop?'正在暂停':j.phase==='preparing'?'正在加密':j.mode==='up'?'正在归档':j.directBytes?'设备直传':'正在接收')+' · '+percent+'%'
+  if(j.stage==='connecting')return '正在连接文件通道'
+  if(j.stage==='committing')return '正在确认归档'
+  if(j.stage==='verifying')return '正在校验'
+  const preparing=j.phase==='preparing'||j.stage==='preparing'
+  const action=preparing?'正在加密':j.mode==='up'?'正在归档':'正在接收'
+  const percent=j.size?Math.min(99,Math.floor(100*progressBytes(j)/j.size)):0
+  return j.size?action+' · '+percent+'%':action
 }
-function quota(used:number,limit:number){
+const failedText=(j:Job)=>{
+  if(j.quota)return '云盘空间不足'
+  if(j.stage==='connecting'){
+    if(/本机分块|缓存|清单|不可用|无权|不匹配|已被删除/.test(j.reason))return j.mode==='up'?'归档未完成':'接收未完成'
+    return '文件通道连接失败'
+  }
+  if(j.stage==='committing')return '归档结果待确认'
+  if(j.stage==='verifying')return '校验未完成'
+  if(j.stage==='preparing'||!j.task)return '准备文件失败'
+  return j.mode==='up'?'归档中断':'接收中断'
+}
+const sentText='已归档 · 消息已发送'
+// A confirmed message is not evidence of receipt or a saved copy.
+export function pendingText(j:Job){
+  if(j.confirmed)return sentText
+  const stopped=j.phase==='failed'||j.phase==='paused'||j.phase==='done'
+  if(j.stage==='sending')return stopped?'已归档 · 发送结果待确认':'已归档 · 正在发送'
+  if(j.archived)return '已归档 · 待发送'
+  if(j.phase==='done')return '发送结果待确认'
+  if(j.phase==='failed')return '未发送 · '+failedText(j)
+  if(j.phase==='paused')return j.stage==='committing'?'未发送 · 归档结果待确认':'未发送 · 已暂停'
+  if(j.phase==='waiting')return '待发送 · 已排队'
+  return progressText(j)
+}
+export function jobText(j:Job){
+  if(j.mode==='up'&&j.confirmed)return '已归档'
+  if(j.phase==='done')return j.mode==='up'?'已归档':j.directBytes?'已校验 · 设备直传 '+humanSize(j.directBytes):'已校验'
+  if(j.mode==='up'&&j.archived)return '已归档 · 清单待同步'
+  if(j.phase==='failed')return failedText(j)
+  if(j.phase==='paused')return j.stage==='committing'?'归档结果待确认':'已暂停'
+  return progressText(j)
+}
+function jobStatus(j:Job,toDevice:boolean){
+  const status=toDevice?pendingText(j):jobText(j)
+  const line=span(j.phase==='failed'?'errorText':'jobText','')
+  if(status===sentText)line.append(span('','已归档'),' · 消息已发送')
+  else line.textContent=status
+  if(j.phase==='failed'&&j.reason){
+    const reason=j.reason.replace('未连接到 PaCore，请检查网络并重试','请求未完成，请检查网络后重试')
+      .replace('当前网络无法直连 PaCore，进度已保留。可切换网络后重试。','进度已保留，可切换网络后继续')
+      .replace('PaCore 直连已中断，请续传','请检查网络后继续传输')
+    if(!status.includes(reason))line.append(' · '+reason)
+  }
+  return line
+}
+function quota(page:DrivePage){
+  const {used_bytes:used,quota_bytes:limit,reserved_bytes:reserved,available_bytes:available}=page
+  const full=available===0&&limit>0
+  const label=!limit?'未分配容量':full?(reserved?'暂无可用容量':'已满，请清理'):available<limit*.1?'剩余不足 10%':'云端用量'
   const meter=tag('progress','')
   meter.max=Math.max(1,limit);meter.value=used
   meter.setAttribute('aria-label','已用容量')
-  return box('quota',box('row',span('grow','我的文件'),span('',humanSize(used)+' / '+humanSize(limit))),meter)
+  const amount='已用 '+humanSize(used)+' / '+humanSize(limit)
+  meter.setAttribute('aria-valuetext',amount)
+  const summary=box('quota',box('row',span('grow',label),span('',amount)),meter)
+  summary.classList.toggle('full',full)
+  if(reserved)summary.append(span('muted','上传预留 '+humanSize(reserved)+' · 可用 '+humanSize(available)))
+  return summary
 }
 function details(d:Device){
   return box('identity',box('row',avatar(d),box('grow',tag('strong','block',d.name),span('muted',identity(d)))),
     tag('code','fingerprint',fingerprint(d.public_key)))
 }
 const fileName=(j:Job)=>j.name+(j.task?.kind==='folder'?'.zip':'')
+// Ellipsize only the stem. The final extension must remain visible before
+// saving, including on narrow screens where the action buttons take priority.
+function showName(label:HTMLElement,name:string){
+  label.title=name
+  const ext=/\.[a-z0-9]{1,10}$/i.exec(name)?.[0]
+  if(!ext||ext===name){
+    label.style.removeProperty('display')
+    label.textContent=name
+    return
+  }
+  label.style.display='flex'
+  const suffix=tag('bdi','',ext)
+  suffix.style.flex='none'
+  label.replaceChildren(span('cut',name.slice(0,-ext.length)),suffix)
+}
 // Keep both ends of the file list on a row boundary at rest. Measure the
 // actual controls (safe areas, translations, user fonts and warnings included).
 function fitDrive(d:HTMLDialogElement,body:HTMLElement,list:HTMLElement){
@@ -95,6 +167,7 @@ function fitDrive(d:HTMLDialogElement,body:HTMLElement,list:HTMLElement){
 }
 export class Panels {
   private jobsView?:HTMLElement
+  private jobRows=new Map<Job,{row:HTMLElement;buttons:string}>()
   private previewId?:string
   refreshCapacity=()=>{}
   private current=0
@@ -204,10 +277,14 @@ export class Panels {
   }
   transfers(tab=0,previewId?:string){
     if(tab===2){this.cloud();return}
-    const {content}=sheet('传输记录','归档后可以关闭发送设备。接收端校验并保存后，原件仍会占用发送方配额，直到手动清理。')
+    const {d,content}=sheet('传输记录','“已归档”表示云盘收齐了文件。“消息已发送”表示服务器接受了消息，无法据此判断对方是否已保存。发送结果待确认时，点继续传输核对原任务。接收文件校验后，还需选择保存位置。')
     const bar=box('segmented')
     this.current=tab;this.previewId=previewId
     const view=this.jobsView=box('list jobs')
+    this.jobRows.clear()
+    d.addEventListener('close',()=>{
+      if(this.jobsView===view){this.jobsView=undefined;this.jobRows.clear();this.previewId=undefined}
+    },{once:true})
     for(const [i,text] of ['全部传输','未完成','云盘'].entries())
       bar.append(command(text,undefined,()=>this.transfers(i),i===tab?'selected':''))
     content.append(bar,view)
@@ -225,8 +302,41 @@ export class Panels {
       return
     }
     const list=[...this.m.files.jobs.values()].reverse().filter(j=>!this.current||j.phase!=='done')
-    const fragment=document.createDocumentFragment()
+    // A progress tick must not detach the button under the pointer or keyboard focus.
+    const next=new Map<Job,{row:HTMLElement;buttons:string}>()
+    let restore:HTMLElement|null=null
     for(const j of list){
+      const old=this.jobRows.get(j)
+      const shape=[!!j.running,!!j.task,!!j.retry,!!j.quota,!!j.output,j.phase==='done'].join()
+      const row=old?.buttons===shape?old.row:this.jobRow(j)
+      if(old&&old.row!==row&&old.row.contains(document.activeElement)){
+        const label=document.activeElement?.getAttribute('aria-label')
+        if(label==='暂停'||label==='继续传输')restore=row.querySelector('[aria-label="暂停"],[aria-label="继续传输"]')
+      }
+      next.set(j,{row,buttons:shape})
+      if(old?.row===row&&!j.running&&row.dataset.phase===j.phase&&row.dataset.stage===(j.stage??'')&&row.dataset.archived===String(!!j.archived))continue
+      const bar=row.querySelector('progress')!
+      bar.hidden=!j.running
+      if(j.stage==='connecting'||j.phase==='waiting')bar.removeAttribute('value')
+      else bar.value=progressBytes(j)
+      bar.setAttribute('aria-label',j.phase==='preparing'?'加密进度':'传输进度')
+      row.lastElementChild!.replaceWith(jobStatus(j,j.peer!==this.m.self.id&&j.mode==='up'))
+      row.dataset.phase=j.phase
+      row.dataset.stage=j.stage??''
+      row.dataset.archived=String(!!j.archived)
+    }
+    for(const [job,{row}] of this.jobRows)if(next.get(job)?.row!==row)row.remove()
+    this.jobRows=next
+    if(!list.length){view.replaceChildren(box('empty','暂无记录'));return}
+    view.querySelector('.empty')?.remove()
+    let pos=0
+    for(const {row} of next.values()){
+      if(view.children[pos]!==row)view.insertBefore(row,view.children.item(pos))
+      pos++
+    }
+    restore?.focus({preventScroll:true})
+  }
+  private jobRow(j:Job){
       const buttons=box('jobActions')
       if(j.running&&j.task)buttons.append(btn('暂停',Pause,()=>this.m.files.pause(j)))
       else if(j.phase!=='done'&&(j.task||j.retry))buttons.append(btn('继续传输',Play,()=>this.m.files.resume(j)))
@@ -234,16 +344,23 @@ export class Panels {
       if(j.output)buttons.append(btn('查看与保存',Download,()=>this.preview(j)))
       if(!j.running)buttons.append(btn(j.phase==='done'?'移除记录':'取消传输',X,()=>{
         if(j.phase==='done')return this.m.files.forget(j)
-        confirm('取消传输','将删除本机缓存并释放未完成的归档。','取消传输',()=>this.m.files.forget(j,true),true)
+        const impact=j.mode==='down'?'将删除本机接收缓存，云端原件会保留。'
+          :j.stage==='sending'?'发送结果待确认。移除本机任务不会撤回已发消息，云端原件会保留。'
+          :j.archived?'将删除本机任务和缓存，云端原件会保留。'
+          :'将删除本机缓存并释放未完成上传的预留容量，已归档的原件会保留。'
+        confirm('取消传输',impact,'取消传输',()=>this.m.files.forget(j,true),true)
       }))
-      const bar=tag('progress','');bar.value=j.done;bar.max=Math.max(1,j.size);bar.setAttribute('aria-label','传输进度')
+      const bar=tag('progress','')
+      bar.max=Math.max(1,j.size)
       const peer=this.m.devices.get(j.peer)
-      fragment.append(box('job',box('row',icon(j.mode==='up'?ArrowUp:ArrowDown),
-        box('grow',tag('strong','cut',j.name),span('muted cut',(peer?.name??'设备')+' · '+humanSize(j.size))),buttons),
-        j.running&&bar,span(j.phase==='failed'?'errorText':'jobText',jobText(j))))
-    }
-    if(!list.length)fragment.append(box('empty','暂无记录'))
-    view.replaceChildren(fragment)
+      const cloud=j.peer===this.m.self.id
+      const target=cloud?'我的云盘':peer?this.m.display(peer):'设备 #'+j.peer.slice(-6)
+      const label=tag('strong','cut')
+      showName(label,j.name)
+      const detail=span('muted cut',humanSize(j.size)+' · '+target)
+      detail.title=peer&&!cloud?target+' · '+identity(peer):target
+      return box('job',box('row',icon(j.mode==='up'?ArrowUp:ArrowDown),
+        box('grow',label,detail),buttons),bar,span('jobText',''))
   }
   preview(j:Job){
     if(!j.output)throw Error('请重新下载')
@@ -298,7 +415,7 @@ export class Panels {
       command('管理云盘',Cloud,()=>this.cloud(),'primary'))
   }
   cloud(scope:DriveScope='all'){
-    const {content,d}=sheet('私人云盘','一键清理默认只选聊天附件。聊天附件和单独上传的原件共用账号配额。只有持有云盘密钥的已批准设备可解密，退出登录不会删除云端文件。')
+    const {content,d}=sheet('私人云盘','已用只计算已归档的文件。上传预留会减少可用容量，未完成的上传不能下载，可在原设备继续传输。一键清理只清理聊天附件，保留单独上传的文件。退出登录不会删除云端文件。')
     d.classList.add('cloudSheet')
     const info=box('driveSummary'),list=box('list driveList'),bar=box('segmented driveTabs')
     const search=input('查找文件','search','查找已加载的文件')
@@ -394,13 +511,8 @@ export class Panels {
     const more=command('加载更多',ChevronDown,async()=>{await load()},'subtle')
     const updateMeter=(page:DrivePage)=>{
         info.querySelector('.quota')?.remove()
-        const meter=quota(page.used_bytes+page.reserved_bytes,page.quota_bytes)
-        const full=page.available_bytes===0
-        upload.disabled=folder.disabled=full||!this.m.drive.ready
-        meter.querySelector('.grow')!.textContent=page.quota_bytes===0?'未分配容量':full?'已满，请清理':page.available_bytes<page.quota_bytes*.1?'剩余不足 10%':'云端用量'
-        meter.classList.toggle('full',full)
-        if(page.reserved_bytes)meter.append(span('muted cut','上传中预留 '+humanSize(page.reserved_bytes)+' · 可用 '+humanSize(page.available_bytes)))
-        info.prepend(meter)
+        upload.disabled=folder.disabled=page.available_bytes===0||!this.m.drive.ready
+        info.prepend(quota(page))
     }
     const refresh=()=>{
       if(!d.open)return
@@ -429,26 +541,33 @@ export class Panels {
           }else chosen.delete(item.id)
           updateSelection()
         }
-        const name=tag('strong','cut',item.state==='uploading'?'未完成的上传':'加密附件 · '+item.id.slice(-6))
-        const meta=span('muted cut',humanSize(item.size)+' · '+formatTime(item.created_at))
+        const incomplete=item.state==='uploading'
+        const name=tag('strong','cut')
+        const job=this.m.files.jobs.get(item.id)
+        showName(name,job?.name??(incomplete?'未完成的上传 · ':'加密附件 · ')+item.id.slice(-6))
+        const state=incomplete?'未完成 · 不可下载':item.standalone?'单独上传':item.message_id?'聊天附件':'已归档 · 发送未确认'
+        const meta=span('muted cut',state)
+        // Omit whole trailing fields when there is not enough room.
+        meta.style.cssText='display:flex;flex-wrap:wrap;column-gap:4px;line-height:1.4;max-height:1.4em'
+        meta.append(span('','· '+humanSize(item.size)),span('','· '+formatTime(item.created_at)))
+        meta.title=meta.textContent||''
         const detail=tag('label','grow',name,meta)
         check.id='drive-'+item.id
         detail.htmlFor=check.id
         const row=box('driveRow',check,detail)
-        const download=btn('下载',Download,()=>{})
+        row.dataset.state=item.state
+        const download=btn(incomplete?'未完成，暂不可下载':'下载',Download,()=>{})
         download.disabled=true
         row.append(download,btn('删除此文件',Trash2,()=>cleanup([item.id])))
         list.append(row)
-        const job=this.m.files.jobs.get(item.id)
-        if(job)name.textContent=job.name
-        name.title=name.textContent||''
+        if(item.state!=='committed')continue
         if(item.has_entry&&this.m.drive.ready)tasks.push(async()=>{
           if(!d.open)return
           try{
             const data=await this.m.drive.get(item.id)
             validate(data.attachment,data.kind)
             if(!d.open)return
-            name.textContent=name.title=data.attachment.name
+            showName(name,data.attachment.name)
             if(search.value)filter()
             check.setAttribute('aria-label','选择 '+name.textContent)
             download.replaceWith(btn('下载 '+name.textContent,Download,()=>this.driveReceive(item,data)))

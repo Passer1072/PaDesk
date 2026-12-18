@@ -150,7 +150,8 @@ await fixture(async({open,root,tmp,code,password,events,errors,stub})=>{
       await chooser.setFiles({name:basename(sample),mimeType:'application/octet-stream',buffer:payload})
       await action(p,'确认发送').click()
       const sent=await command('wait-file',{sample})
-      await action(p,'关闭').click()
+      await p.locator('.history [data-mid] [data-file]').filter({hasText:basename(sample)}).waitFor()
+      assert.equal(await p.locator('dialog[open]').count(),0)
       return {sent,digest:hash(payload)}
     }
     const sendBrowser=async(sample,mode,staged)=>{

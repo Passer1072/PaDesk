@@ -40,6 +40,7 @@ class Connection {
   private busy=false
   private closed=false
   private opened=false
+  private wake?:()=>void
   private sent=0
   private supplying?:{data:Uint8Array;pos:number}
   constructor(readonly sid:string,readonly route:Address,readonly client:boolean,
@@ -59,6 +60,14 @@ class Connection {
   }
   private deadline(ms=27000){clearTimeout(this.timer);this.timer=window.setTimeout(()=>this.close(),ms)}
   get ready(){return this.valid()&&this.opened&&this.dc?.readyState==='open'}
+  async waitForOpen(ms:number){
+    if(!ms||!this.client||this.ready||!this.valid()||this.wake)return
+    await new Promise<void>(resolve=>{
+      const finish=()=>{clearTimeout(timer);this.wake=undefined;resolve()}
+      const timer=setTimeout(finish,ms)
+      this.wake=finish
+    })
+  }
   private bind(dc:RTCDataChannel){
     this.dc=dc
     dc.binaryType='arraybuffer'
@@ -68,6 +77,7 @@ class Connection {
     const opened=()=>{
       if(!this.valid())return this.close()
       this.opened=true
+      this.wake?.()
       this.ice.close()
       this.deadline()
     }
@@ -187,6 +197,7 @@ class Connection {
   close(){
     if(this.closed)return
     this.closed=true;clearTimeout(this.timer);this.ice.close()
+    this.wake?.()
     this.book.drop(this)
     this.reading?.resolve();this.reading=this.supplying=undefined
     this.dc?.close();this.pc.close()
@@ -257,9 +268,13 @@ export class Direct {
       void link.start().catch(()=>link.close())
     }catch{/* PaCore archive remains available. */}
   }
-  async fetch(m:Manifest,index:number,bytes:number){
+  async fetch(m:Manifest,index:number,bytes:number,waitMs=0){
     for(const link of this.links.values()){
-      if(!link.client||link.route.tid!==m.id||!link.ready)continue
+      if(!link.client||link.route.tid!==m.id)continue
+      // Only wait for a consented connection that the recipient has already
+      // initiated. Do not discard a late answer when archive ICE fails early.
+      if(!link.ready&&waitMs)await link.waitForOpen(waitMs)
+      if(!link.ready)continue
       const data=await link.get(index,bytes+40)
       if(data){
         try{

@@ -82,13 +82,13 @@ await fixture(async({open,code,password,events,errors,tmp})=>{
       throw Error('WebRTC lab: '+reason.slice(0,120))
     }
   }
-  await wait(a,a.locator('.jobs .jobText').first().filter({hasText:/已归档/}))
+  await wait(a,a.locator('.history [data-mid] [data-file]').filter({hasText:name}))
   const up=performance.now()-start,upStalls=await delays(a)
   if(process.env.PADESK_QA_PROFILE==='1')console.log('trace',await a.evaluate(()=>performance.getEntriesByType('mark')
     .filter(e=>e.name.startsWith('p:')).map((e,i,x)=>[e.name.split(':').at(-1),Math.round(e.startTime-window.qaStart),Math.round((x[i+1]?.startTime??e.startTime)-e.startTime)]).filter(v=>v[2]>=30).slice(0,28)))
   assert(events.some(([m,u])=>m==='POST'&&u==='/v1/rtc/offer'))
   await b.locator('.history .fileCard').filter({hasText:name}).waitFor()
-  await action(a,'关闭').click()
+  assert.equal(await a.locator('dialog[open]').count(),0)
   await action(a,'我的账号').click()
   await action(a,'退出登录').click()
   await action(a,'退出登录').click()

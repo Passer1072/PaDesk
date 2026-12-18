@@ -36,6 +36,8 @@ export class Api {
     const parent=this.controller.signal
     const abort=()=>guard.abort()
     parent.addEventListener('abort',abort,{once:true})
+    init.signal?.addEventListener('abort',abort,{once:true})
+    if(parent.aborted||init.signal?.aborted)abort()
     const timer=setTimeout(()=>guard.abort(new DOMException('超时','TimeoutError')),timeout)
     try {
       // With no-referrer, WebKit sends the literal Origin "null" for
@@ -47,11 +49,15 @@ export class Api {
         throw new ServiceError(r.status,body.error||'network',typeof body.message==='string'?body.message:'PaCore 暂不可用 · '+r.status)
       }
       return await consume(r)
-    } finally {clearTimeout(timer);parent.removeEventListener('abort',abort)}
+    } finally {
+      clearTimeout(timer)
+      parent.removeEventListener('abort',abort)
+      init.signal?.removeEventListener('abort',abort)
+    }
   }
   async get<T>(path:string):Promise<T>{return this.response(path,{},r=>r.json())}
-  async post<T=unknown>(path:string,body:unknown={},timeout?:number):Promise<T>{
-    return this.response(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},r=>r.json(),timeout)
+  async post<T=unknown>(path:string,body:unknown={},timeout?:number,signal?:AbortSignal):Promise<T>{
+    return this.response(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal},r=>r.json(),timeout)
   }
   async remove(path:string){await this.response(path,{method:'DELETE'},r=>r.arrayBuffer())}
   async login(username:string,password:string,name:string,code?:string) {

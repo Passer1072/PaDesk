@@ -6,7 +6,7 @@ import {
 } from 'lucide'
 import {type Device,humanSize} from './types'
 import {Model,brief,type Letter} from './model'
-import {jobText,Panels} from './panels'
+import {jobText,pendingText,Panels} from './panels'
 import type {Job} from './files'
 import {appearance} from './preferences'
 import {RemoteViewer} from './viewer'
@@ -40,6 +40,7 @@ export class Workspace {
   private readonly transfer=btn('传输记录',ArrowLeftRight,()=>this.panels.transfers())
   private readonly sheetSearch=box('searchbar')
   private readonly recorderButton=btn('语音消息',Mic,()=>this.record())
+  private readonly pendingButton=command('查看待发文件',undefined,()=>this.showPending(),'pendingCount')
   private readonly toBottom=btn('跳至最新',ChevronDown,()=>this.bottom(),'toBottom')
   private visible=new Map<string,Letter>()
   private observer?:IntersectionObserver
@@ -54,6 +55,8 @@ export class Workspace {
   private showSearch=false
   private listSignature=''
   private pendingScroll=true
+  private followBottom=true
+  private resizeHistory?:ResizeObserver
   private scrolls=new Map<string,number>()
   private recordingDialog?:HTMLDialogElement
   constructor(private m:Model,logout:()=>void){
@@ -71,12 +74,21 @@ export class Workspace {
     this.peerSearch.autocomplete='off'
     this.filter.oninput=()=>{this.feedLimit=this.filter.value?100:this.limits.get(this.peer)??40;this.renderMessages(true)}
     this.history.onscroll=()=>{
-      this.toBottom.hidden=this.atBottom()
+      this.followBottom=this.atBottom()
+      this.toBottom.hidden=this.followBottom
       if(this.history.scrollTop<130 && !this.filter.value && !this.pendingScroll && this.history.scrollHeight>this.history.clientHeight+140)
         void this.older().catch(report)
     }
     this.history.setAttribute('aria-label','会话记录')
+    this.resizeHistory=new ResizeObserver(()=>{
+      if(!this.peer||this.stopped||!this.history.clientHeight)return
+      if(this.followBottom)this.bottom()
+      else this.toBottom.hidden=this.atBottom()
+    })
+    this.resizeHistory.observe(this.history)
     this.toBottom.hidden=true
+    this.pendingButton.hidden=true
+    this.server.title='消息服务在线。文件通过独立的加密通道传输。'
     this.sheetSearch.append(icon(Search),this.filter,btn('取消搜索',X,()=>this.toggleSearch(false)))
     this.sheetSearch.hidden=true
     const account=command('我的账号',undefined,()=>this.panels.account(),'avatarBtn',false)
@@ -103,6 +115,7 @@ export class Workspace {
     this.stopped=true
     this.observer?.disconnect()
     this.viewer.destroy()
+    this.resizeHistory?.disconnect()
     this.recordingDialog?.close()
     this.recorder?.stream.getTracks().forEach(t=>t.stop())
     window.removeEventListener('resize',this.onSize)
@@ -119,6 +132,7 @@ export class Workspace {
   }
   network(ok:boolean){
     this.server.replaceChildren(span('dot'+(ok?' online':''),''),ok?'PaCore':'离线')
+    this.server.title=ok?'消息服务在线。文件通过独立的加密通道传输。':'消息服务已断开'
     if(!ok)this.viewer.disconnected()
   }
   private guardDrop=(e:DragEvent)=>e.preventDefault()
@@ -320,7 +334,7 @@ export class Workspace {
     if(!items.childElementCount)items.append(box('empty','暂无文件'))
   }
   private atBottom(){return this.history.scrollHeight-this.history.scrollTop-this.history.clientHeight<90}
-  private bottom(){this.history.scrollTop=this.history.scrollHeight;this.toBottom.hidden=true}
+  private bottom(){this.followBottom=true;this.history.scrollTop=this.history.scrollHeight;this.toBottom.hidden=true}
   private olderBusy=false
   private async older(){
     const peer=this.peer
@@ -371,20 +385,33 @@ export class Workspace {
         if(day!==prevDay){output.append(box('date',day));prevDay=day}
         output.append(this.renderLetter(letter))
       }
+      let outgoing=0
       for(const item of this.m.unsent.values()){
         if(item.to!==d.id||thread?.some(l=>l.msg.id===item.id))continue
         const payload=this.m.api.identity.open<{text:string}>(d,item.body)
         const state=this.m.pending.get(item.id)
         const info=state?box('meta',state==='sending'?'发送中…':'移除中…'):box('meta','待发送',
           btn('重试',RefreshCw,()=>this.m.retry(item)),btn('丢弃',X,()=>this.m.discard(item)))
+        outgoing++
         output.append(box('letter mine outbox',box('bubble',span('messageText',payload.text)),info))
       }
-      if(!list.length)output.append(box('empty',!thread?'正在读取…':this.filter.value?'没有匹配的消息':'还没有消息'))
+      const pending=this.pendingUploads(d.id)
+      this.updatePendingButton(pending)
+      for(const job of pending){
+        if(this.filter.value&&!matches(job.name,this.filter.value))continue
+        output.append(this.pendingCard(job))
+        outgoing++
+      }
+      if(!list.length&&!outgoing)output.append(box('empty',!thread?'正在读取…':this.filter.value?'没有匹配的消息':'还没有消息'))
       this.history.replaceChildren(output)
       for(const row of this.history.querySelectorAll<HTMLElement>('[data-mid]'))this.observer?.observe(row)
       if(this.pendingScroll&&thread){
         this.pendingScroll=false
-        if(this.scrolls.has(this.peer))this.history.scrollTop=this.scrolls.get(this.peer)!
+        if(this.scrolls.has(this.peer)){
+          this.history.scrollTop=this.scrolls.get(this.peer)!
+          this.followBottom=this.atBottom()
+          this.toBottom.hidden=this.followBottom
+        }
         else this.bottom()
       }else if(!prepend&&atEnd)this.bottom()
       else if(anchor?.dataset.mid){
@@ -429,7 +456,7 @@ export class Workspace {
       e.preventDefault();this.actions(l)
     }
     const info=box('meta',formatTime(m.created_at))
-    if(mine)info.append(span('receipt',m.read_at?'已读':'已送达'),icon(m.read_at?CheckCheck:Check))
+    if(mine)info.append(span('receipt',m.read_at?'已读':d.attachment?'已发送':'已送达'),icon(m.read_at?CheckCheck:Check))
     info.append(menu)
     row.append(bubble,info)
     return row
@@ -474,6 +501,76 @@ export class Workspace {
     void this.m.files.receive(d,l.data)
     this.panels.transfers(0,id)
   }
+  // A queued file is local to the sender. It never participates in paging or
+  // read receipts. Only the confirmed message belongs to the shared history.
+  private pendingUploads(peer:string){
+    const jobs=[...this.m.files.jobs.values()].filter(j=>
+      j.peer===peer&&j.mode==='up'&&j.phase!=='done'&&!j.confirmed)
+    if(!jobs.length)return jobs
+    const seen=new Set((this.m.threads.get(peer)??[]).filter(l=>l.msg.from===this.m.self.id).map(l=>l.msg.transfer_id))
+    return jobs.filter(j=>!seen.has(j.id))
+  }
+  private updatePendingButton(jobs:Job[]){
+    const b=this.pendingButton
+    b.hidden=!jobs.length
+    if(!jobs.length)return
+    const failed=jobs.some(j=>j.phase==='failed')
+    const label=jobs.length+(failed?' 个待处理':' 个待发')
+    b.textContent=label
+    b.title=jobs.length===1?jobs[0].name:label
+    b.setAttribute('aria-label','查看待发文件，'+label)
+    b.classList.toggle('needsRetry',failed)
+  }
+  private showPending(){
+    if(this.showSearch)this.toggleSearch(false)
+    queueMicrotask(()=>{
+      const card=this.history.querySelector<HTMLElement>('.pendingFile.needsRetry')??
+        this.history.querySelector<HTMLElement>('.pendingFile')
+      if(card)card.scrollIntoView({block:'nearest'})
+      else this.panels.transfers(1)
+    })
+  }
+  private pendingCard(j:Job){
+    const row=box('letter mine pendingFile')
+    row.dataset.pendingFile=j.id
+    const name=tag('strong','pendingName',j.name)
+    name.title=j.name
+    const open=btn('查看传输详情',Ellipsis,()=>this.panels.transfers(1))
+    const status=span('pendingStatus','')
+    const retry=command('重试发送',RefreshCw,()=>{
+      if(j.running||this.m.files.jobs.get(j.id)!==j||j.confirmed||this.peer!==j.peer)return
+      const device=this.m.devices.get(j.peer)
+      if(!device||device.status!=='active')throw Error('设备不可用，请重新确认收件人')
+      this.m.api.identity.pin(device)
+      return this.m.files.resume(j)
+    },'pendingRetry')
+    const bar=tag('progress','pendingBar')
+    bar.setAttribute('aria-label','文件进度')
+    const ext=j.name.match(/\.([a-zA-Z0-9]{1,8})$/)?.[1]
+    const size=humanSize(j.size)+(ext&&j.task?.kind!=='folder'?' · '+ext.toUpperCase():'')
+    const card=box('bubble hasFile pendingBody',
+      box('pendingTop',box('art',icon(fileIcon(j.task?.kind??'file'))),
+        box('grow',name,span('muted block',size)),open),
+      bar,box('pendingFooter',status,retry))
+    row.append(card)
+    this.paintPending(row,j)
+    return row
+  }
+  private paintPending(row:HTMLElement,j:Job){
+    const text=row.querySelector<HTMLElement>('.pendingStatus')!
+    const failed=j.phase==='failed'
+    row.dataset.phase=j.phase
+    row.classList.toggle('needsRetry',failed)
+    text.textContent=pendingText(j)
+    text.title=j.reason||text.textContent
+    const retry=row.querySelector<HTMLButtonElement>('.pendingRetry')!
+    retry.hidden=!(failed||j.phase==='paused')||!!j.running||!(j.task||j.retry)
+    const bar=row.querySelector<HTMLProgressElement>('.pendingBar')!
+    bar.hidden=!(j.size>0&&(j.phase==='preparing'||j.phase==='busy')&&!j.archived)
+    bar.max=Math.max(1,j.size)
+    if(j.stage==='connecting')bar.removeAttribute('value')
+    else bar.value=Math.min(j.size,j.done+(j.inFlight??0))
+  }
   private onJob(j:Job){
     if(this.stopped)return
     this.panels.updateJobs()
@@ -482,10 +579,21 @@ export class Workspace {
     if(j.peer===this.peer){
       const card=this.history.querySelector<HTMLElement>('[data-file="'+j.id+'"] .muted')
       if(card)card.textContent=humanSize(j.size)+' · '+jobText(j)
-      if(j.phase==='done'){this.renderMessages();this.renderFiles()}
+      if(j.mode==='up'){
+        const row=this.history.querySelector<HTMLElement>('[data-pending-file="'+j.id+'"]')
+        const pending=this.m.files.jobs.get(j.id)===j&&!j.confirmed&&j.phase!=='done'
+        if(row&&pending){
+          const stick=this.followBottom&&row===this.history.lastElementChild
+          const prior=row.dataset.phase
+          this.paintPending(row,j)
+          if(stick&&prior!==j.phase)this.bottom()
+          if(j.phase==='failed'||j.phase==='paused'||j.phase==='waiting')this.updatePendingButton(this.pendingUploads(j.peer))
+        }else if(row||pending&&matches(j.name,this.filter.value)||j.phase==='done')this.renderMessages()
+      }else if(j.phase==='done')this.renderMessages()
     }
-    if(j.phase==='failed'&&!document.querySelector('.jobs')&&!(j.quota&&document.querySelector('dialog[open]')))toast(j.reason,true)
-    if(j.phase==='done'&&j.mode==='up'&&!document.querySelector('.jobs'))toast('已归档 · '+j.name)
+    const inChat=j.mode==='up'&&j.peer===this.peer&&!this.filter.value&&this.history.isConnected
+    if(j.phase==='failed'&&!inChat&&!document.querySelector('.jobs')&&!(j.quota&&document.querySelector('dialog[open]')))toast(j.reason,true)
+    if(j.phase==='done'&&j.mode==='up'&&j.peer===this.m.self.id&&!document.querySelector('.jobs'))toast('已归档 · '+j.name)
   }
   private setReply(l?:Letter){
     this.reply=l;this.renderReply();this.remember()
@@ -527,7 +635,7 @@ export class Workspace {
   }
   private buildComposer(){
     this.tools.append(btn('添加文件',Paperclip,()=>this.pick()),btn('原图或视频',ImageIcon,()=>this.pick('gallery')),
-      btn('文件夹',Folder,()=>this.pick('folder')),this.recorderButton,box('grow'),this.toBottom,
+      btn('文件夹',Folder,()=>this.pick('folder')),this.recorderButton,box('grow'),this.pendingButton,this.toBottom,
       btn('传输记录',ArrowLeftRight,()=>this.panels.transfers(),'back'))
     this.text.autocomplete='off';this.text.maxLength=32000;this.text.rows=1
     this.text.setAttribute('aria-label','消息')
@@ -576,9 +684,10 @@ export class Workspace {
         span('muted',files.length+' 个文件 · '+humanSize(size))),'确认发送',()=>{
       this.ensure(d)
       if(this.peer!==d.id)throw Error('目标设备已改变，本次未发送')
+      if(this.showSearch)this.toggleSearch(false)
       if(folder)void this.m.files.upload(d,files,true)
       else for(const file of files)void this.m.files.upload(d,[file],false,voice)
-      this.panels.transfers()
+      queueMicrotask(()=>{if(this.peer===d.id)this.bottom()})
     })
   }
   private async record(){

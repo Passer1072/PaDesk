@@ -39,6 +39,7 @@ await fixture(async({open,code,password,events})=>{
   await b.getByRole('heading',{name:'发送语音'}).waitFor()
   assert(!events.slice(start).some(([m,u])=>m==='POST'&&u==='/v1/messages'))
   await action(b,'确认发送').click()
+  await action(b,'传输记录').first().click()
   await b.locator('.jobs .jobText').filter({hasText:'已归档'}).waitFor()
   await a.locator('.history .fileCard').first().click()
   await a.locator('dialog[open] audio.media').waitFor()

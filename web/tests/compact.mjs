@@ -59,6 +59,7 @@ await fixture(async({open,root,code,password,errors})=>{
   const [chooser]=await Promise.all([p.waitForEvent('filechooser'),action(p,'添加文件').click()])
   await chooser.setFiles([0,1,2,3].map(i=>({name:'出行照片长文件名-'+i+'.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4096,i)})))
   await action(p,'确认发送').click()
+  await action(p,'传输记录').first().click()
   await p.locator('.jobText').filter({hasText:'已归档'}).nth(3).waitFor()
   for(const size of sizes.slice(0,3)){
     await resize(p,size)

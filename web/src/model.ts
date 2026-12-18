@@ -127,6 +127,7 @@ export class Model {
     }catch{return {msg,invalid:true}}
   }
   private upsert(peer:Device,m:Message){
+    if(m.from===this.self.id&&m.transfer_id)this.files.confirm(m)
     if(this.hidden.has(m.id))return
     const list=this.threads.get(peer.id)??[]
     const entry=this.decode(peer,m)

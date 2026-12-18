@@ -10,14 +10,17 @@ import {raw,b64,chunkEncode,chunkDecode,pieceDigest} from './keys'
 import {humanSize,chunkSize,validId,uuid,utf8,type Body,type Kind,type Manifest,type Device,type Transfer,type Message} from './types'
 
 type Mode='up'|'down'
+type Stage='preparing'|'connecting'|'transferring'|'committing'|'sending'|'verifying'
 interface Pending {
   manifest:Manifest; peer:string; mode:Mode; kind:Kind
   entry?:EntryPost; driveItem?:DriveItem
+  stage?:Stage; archived?:boolean
   message:{id:string; to:string; body:string; transfer_id:string}
 }
 export interface Job {
   id:string; name:string; mode:Mode; size:number; done:number; peer:string
   phase:'preparing'|'paused'|'busy'|'failed'|'done'|'waiting'; reason:string
+  stage?:Stage; archived?:boolean; confirmed?:boolean; inFlight?:number
   directBytes?:number; quota?:boolean
   retry?:()=>Promise<void>
   snapshot?:{file:Blob;hashes:string[]}
@@ -73,6 +76,7 @@ function nonceKey(){return b64(sodium.randombytes_buf(32))}
 function pieceSize(m:Manifest,i:number){return Math.min(chunkSize,m.size-i*chunkSize)}
 function checkTransfer(t:Transfer,m:Manifest,from:string,to:string){
   if(t.id!==m.id || t.size!==m.size || t.chunk_size!==chunkSize||t.chunks!==Math.ceil(m.size/chunkSize)||
+     !['uploading','committed','deleted'].includes(t.state)||
      t.from!==from||t.to!==to||!Array.isArray(t.received)||t.received.some(i=>!Number.isInteger(i)||i<0||i>=t.chunks))throw Error('附件归档与会话不匹配')
 }
 function active(j:Job,api:Api){
@@ -98,27 +102,84 @@ export class Files {
   }
   async restore(){
     const tasks=await this.cache.list<Pending>('jobs')
+    const check:Job[]=[]
     for(const task of tasks){
       validate(task.manifest,task.kind)
       const job=pendingJob(task.manifest,task.peer,task.mode)
       if(this.jobs.has(job.id))continue
       job.task=task
       job.phase='paused'
+      job.stage=task.stage
+      job.archived=task.archived
+      if(job.archived||task.stage==='committing')job.done=job.size
       this.jobs.set(job.id,job)
       this.onUpdate(job)
+      // A lost POST response can predate the latest page of messages. Older
+      // pending records did not carry a stage. Never send on app startup.
+      if(task.mode==='up'&&task.peer!==this.api.me.device.id&&
+          (!task.stage||task.stage==='sending'||task.stage==='committing'))check.push(job)
     }
+    void this.reconcile(check)
+  }
+  private async reconcile(jobs:Job[]){
+    for(const j of jobs){
+      if(this.api.signal.aborted)return
+      if(this.jobs.get(j.id)!==j||j.running||j.confirmed)continue
+      try{
+        const task=j.task!
+        if(task.stage!=='sending'){
+          const t=await this.api.get<Transfer>('/transfers/'+j.id)
+          if(this.jobs.get(j.id)!==j||j.running||j.confirmed)continue
+          checkTransfer(t,task.manifest,this.api.me.device.id,j.peer)
+          if(t.state==='committed'){
+            j.archived=true;j.done=j.size
+            this.onUpdate(j)
+          }
+          if(t.message_id!==task.message.id)continue
+        }
+        const msg=await this.api.get<Message>('/messages/'+task.message.id)
+        if(this.jobs.get(j.id)===j&&!j.running)this.confirm(msg)
+      }catch{/* Leave the task available for a manual retry. */}
+    }
+  }
+  // Called by the ACK, the event feed, and the read-only restoration check.
+  // A transfer number alone is never proof that its message was delivered.
+  confirm(sent:Message){
+    const j=sent.transfer_id&&this.jobs.get(sent.transfer_id)
+    if(!j||j.mode!=='up'||!j.task||j.peer===this.api.me.device.id)return false
+    const msg=j.task.message
+    if(sent.id!==msg.id||sent.from!==this.api.me.device.id||sent.to!==j.peer||msg.to!==j.peer||
+       msg.transfer_id!==j.id||(!sent.retracted&&sent.body!==msg.body)||!Number.isSafeInteger(sent.seq)||sent.seq<=0)return false
+    if(!j.confirmed){
+      j.archived=j.confirmed=true
+      j.done=j.size;j.inFlight=0;j.reason='';j.phase='done'
+      if(!sent.retracted&&j.snapshot)
+        this.direct.remember(j.peer,msg.id,j.task.manifest,j.snapshot.file,j.snapshot.hashes)
+      j.snapshot=undefined
+      if(!j.running){
+        void this.clearLocal(j.id)
+        this.onUpdate(j)
+      }
+    }
+    return true
+  }
+  private async clearLocal(id:string){
+    // Both deletions start together before a later download can reuse the ID.
+    // A local cleanup error must not turn an acknowledged send into a retry.
+    await Promise.allSettled([this.cache.remove('jobs',id),this.cache.trim(id)])
   }
   // Only ciphertext and encrypted manifests are persisted. At most one chunk is on the wire.
   private schedule(job:Job,run:()=>Promise<void>){
     if(job.running)return job.running
     this.jobs.set(job.id,job)
     job.phase='waiting';job.reason='';job.stop=false;job.quota=false;job.retry=undefined
-    this.onUpdate(job)
     job.running=this.queue.then(async()=>{
+      if(job.confirmed)return
       active(job,this.api)
       await run()
       job.phase='done';job.done=job.size
     }).catch(async e=>{
+      if(job.confirmed)return
       job.phase=job.stop?'paused':'failed'
       job.reason=job.stop?'':friendly(e)
       if(!job.stop&&e instanceof ServiceError&&e.code==='quota_exceeded'){
@@ -131,8 +192,13 @@ export class Files {
         await this.cache.trim(job.id).catch(()=>{})
         job.reason='请重新选择原件 · '+friendly(e);job.phase='failed'
       }
-    }).finally(()=>{this.direct.stop(job.id);job.snapshot=undefined;job.running=undefined;this.onUpdate(job)})
+    }).finally(async()=>{
+      this.direct.stop(job.id)
+      if(job.confirmed)await this.clearLocal(job.id)
+      job.inFlight=0;job.running=undefined;this.onUpdate(job)
+    })
     this.queue=job.running
+    this.onUpdate(job)
     return job.running
   }
   private async checkSpace(j:Job){
@@ -167,7 +233,7 @@ export class Files {
     const j=pendingJob(m,peer.id,'up')
     return this.schedule(j,async()=>{
       await this.checkSpace(j)
-      j.phase='preparing';this.onUpdate(j)
+      j.phase='preparing';j.stage='preparing';this.onUpdate(j)
       const dirs=new Set<string>()
       const hashes:string[]=[]
       const canServe=peer.id!==this.api.me.device.id&&!!this.direct.allowed(peer.id)&&m.size>0
@@ -212,7 +278,7 @@ export class Files {
     const body:Body={v:1,id,to,from:this.api.me.device.id,kind,text:'',attachment:m}
     const message={id,to,body:this.api.identity.seal(peer,body),transfer_id:m.id}
     if(message.body.length>8300000)throw Error('文件夹清单过大，请拆分文件夹')
-    const task:Pending={peer:to,manifest:m,mode:'up',kind,message,entry:this.drive.ready?this.drive.pack(kind,m):undefined}
+    const task:Pending={peer:to,manifest:m,mode:'up',kind,message,stage:'connecting',entry:this.drive.ready?this.drive.pack(kind,m):undefined}
     await this.cache.set('jobs',m.id,task)
     j.task=task
   }
@@ -253,7 +319,7 @@ export class Files {
     const job=pendingJob(m,peer.id,'up')
     return this.schedule(job,async()=>{
       await this.checkSpace(job)
-      job.phase='preparing';this.onUpdate(job)
+      job.phase='preparing';job.stage='preparing';this.onUpdate(job)
       const t=await this.api.get<Transfer>('/transfers/'+original.id)
       if(![body.from,body.to].includes(source.id))throw Error('无法确认附件发送方')
       checkTransfer(t,original,body.from,body.to)
@@ -271,54 +337,120 @@ export class Files {
     })
   }
   pause(job:Job){
-    if(job.task&&job.running){job.stop=true;this.direct.stop(job.id);this.onUpdate(job)}
+    if(job.task&&job.running){
+      job.stop=true
+      this.archive.cancel(job.id)
+      this.direct.stop(job.id)
+      this.onUpdate(job)
+    }
   }
   resume(job:Job){
-    if(job.running)return
+    if(this.jobs.get(job.id)!==job||job.running||job.confirmed||job.phase==='done')return
     if(job.retry)return this.schedule(job,job.retry)
     if(job.task)return this.schedule(job,()=>this.run(job))
   }
   async forget(job:Job,discardReservation=false){
+    if(this.jobs.get(job.id)!==job)return
     job.stop=true
+    this.archive.cancel(job.id)
     this.direct.forget(job.id)
     await job.running
     if(job.mode==='up'&&discardReservation&&job.task&&job.phase!=='done'){
       try{
         const t=await this.api.get<Transfer>('/transfers/'+job.id)
-        if(t.state==='committed'&&t.message_id)throw Error('消息可能已发送，请到文件库核实后手动清理')
-        await this.api.remove('/transfers/'+job.id)
+        checkTransfer(t,job.task.manifest,this.api.me.device.id,job.peer)
+        // Only a reservation may be released here. A committed file could
+        // already be referenced by a message whose response was lost.
+        if(t.state==='uploading')await this.api.remove('/transfers/'+job.id)
       }catch(e){if(!(e instanceof ServiceError&&e.status===404))throw e}
     }
     await this.cache.trim(job.id)
     await this.cache.remove('jobs',job.id)
-    job.output=undefined;job.retry=undefined
+    job.output=undefined;job.retry=undefined;job.snapshot=undefined
     this.jobs.delete(job.id)
     this.onUpdate(job)
   }
+  private async checkpoint(j:Job,stage:'committing'|'sending'){
+    active(j,this.api)
+    const task=j.task!
+    j.stage=task.stage=stage
+    task.archived=j.archived
+    this.onUpdate(j)
+    await this.cache.set('jobs',j.id,task)
+    active(j,this.api)
+  }
+  private async block(j:Job,index:number,size:number,put?:Uint8Array){
+    active(j,this.api)
+    if(this.archive.needsChannel){
+      j.stage='connecting'
+      this.onUpdate(j)
+    }
+    try{
+      return await this.archive.request(j.id,index,size,put,bytes=>{
+        active(j,this.api)
+        if(j.stage==='transferring'&&j.inFlight===bytes)return
+        j.stage='transferring';j.inFlight=bytes
+        this.onUpdate(j)
+      })
+    }finally{j.inFlight=0}
+  }
+  private async send(j:Job,t:Transfer){
+    const {message}=j.task!
+    if(t.message_id&&t.message_id!==message.id)throw Error('归档关联的消息不匹配，已停止发送')
+    await this.checkpoint(j,'sending')
+    if(j.confirmed)return
+    let sent:Message
+    if(t.message_id){
+      sent=await this.api.get<Message>('/messages/'+message.id)
+    }else{
+      try{sent=await this.api.post<Message>('/messages',message)}
+      catch(e){
+        if(j.confirmed)return
+        if(e instanceof ServiceError&&e.status<500||j.stop||this.api.signal.aborted)throw e
+        // The write may have succeeded. Verify its original UUID once, never
+        // automatically POST again or create a second message for this file.
+        const found=await this.api.get<Message>('/messages/'+message.id).catch(()=>undefined)
+        if(!found)throw e
+        sent=found
+      }
+    }
+    if(!this.confirm(sent))throw Error('文件消息回执不匹配，请核对会话')
+    this.onSent(sent)
+  }
   private async run(j:Job){
-    const {manifest:m,mode,peer,message,kind}=j.task!
+    const task=j.task!
+    const {manifest:m,mode,peer,message,kind}=task
     const me=this.api.me.device.id
     if(mode==='down')this.checkDownload(m,kind)
-    j.done=0;j.phase='busy'
+    if(j.stage==='preparing'||mode==='down')j.done=0
+    j.phase='busy';j.stage=task.stage??'connecting';j.inFlight=0
     this.onUpdate(j)
     active(j,this.api)
     const path='/transfers/'+m.id
-    const t=mode==='up'?await this.api.post<Transfer>('/transfers',{id:m.id,to:peer,size:m.size}):await this.api.get<Transfer>(path)
-    checkTransfer(t,m,j.task?.driveItem?.from??(message.to===me?peer:me),message.to)
+    let t=mode==='up'?await this.api.post<Transfer>('/transfers',{id:m.id,to:peer,size:m.size}):await this.api.get<Transfer>(path)
+    checkTransfer(t,m,task.driveItem?.from??(message.to===me?peer:me),message.to)
+    if(j.confirmed)return
     if(t.state==='deleted'||mode==='down'&&t.state!=='committed')throw Error('附件尚未归档或已被删除')
     const saved=new Set(t.received)
-    if(mode==='down'&&!j.task!.driveItem&&t.from===peer&&t.to===me&&m.size>0&&
-      (!t.message_id||t.message_id===message.id))this.direct.begin(peer,m.id,message.id)
+    if(mode==='up'){
+      j.archived=t.state==='committed'
+      j.done=j.archived?m.size:[...saved].reduce((n,i)=>n+pieceSize(m,i),0)
+      j.stage=j.archived?'committing':'connecting'
+      this.onUpdate(j)
+      if(j.archived&&peer!==me&&t.message_id)return this.send(j,t)
+    }else if(!task.driveItem&&t.from===peer&&t.to===me&&m.size>0&&t.message_id===message.id){
+      active(j,this.api)
+      this.direct.begin(peer,m.id,message.id)
+    }
     for(let i=0;i<t.chunks;i++){
       active(j,this.api)
       const n=pieceSize(m,i)
       if(mode==='up'){
-        if(t.state!=='committed'&&!saved.has(i)){
-          const box=await this.cache.piece(m.id,i)
-          if(!box||box.length!==n+40)throw Error('本机分块缺失，请取消后重新发送')
-          chunkDecode(m.id,i,m.key,box)
-          await this.archive.request(m.id,i,box.length,box)
-        }
+        if(t.state==='committed'||saved.has(i))continue
+        const box=await this.cache.piece(m.id,i)
+        if(!box||box.length!==n+40)throw Error('本机分块缺失，请取消后重新发送')
+        chunkDecode(m.id,i,m.key,box)
+        await this.block(j,i,box.length,box)
       }else{
         let cached=await this.cache.piece(m.id,i)
         if(cached){
@@ -326,13 +458,14 @@ export class Files {
           catch{cached=undefined}
         }
         if(!cached){
-          let data=await this.direct.fetch(m,i,n)
+          let data=await this.direct.fetch(m,i,n,this.archive.needsChannel?700:0)
           active(j,this.api)
           if(!data){
-            try{data=await this.archive.request(m.id,i,n+40)}
+            try{data=await this.block(j,i,n+40)}
             catch(e){
               active(j,this.api)
-              data=await this.direct.fetch(m,i,n)
+              if(e instanceof ServiceError&&[401,403,404,410].includes(e.status))throw e
+              data=await this.direct.fetch(m,i,n,4000)
               if(!data)throw e
               j.directBytes=(j.directBytes??0)+n
             }
@@ -340,25 +473,31 @@ export class Files {
           }else j.directBytes=(j.directBytes??0)+n
           await this.cache.piece(m.id,i,data)
         }
+        j.stage='transferring'
       }
       j.done+=n;this.onUpdate(j)
     }
     active(j,this.api)
     if(mode==='up'){
-      if(t.state!=='committed')await this.api.post(path+'/commit')
-      active(j,this.api)
-      if(!j.task!.entry&&this.drive.ready){
-        j.task!.entry=this.drive.pack(kind,m)
-        await this.cache.set('jobs',m.id,j.task)
+      if(t.state!=='committed'){
+        await this.checkpoint(j,'committing')
+        t=await this.api.post<Transfer>(path+'/commit')
+        checkTransfer(t,m,me,peer)
+        if(t.state!=='committed')throw Error('归档尚未确认，请继续传输')
       }
-      if(j.task!.entry)await this.drive.save(m,kind,j.task!.entry)
-      if(peer!==me){
-        const sent=await this.api.post<Message>('/messages',message)
-        if(j.snapshot&&sent.id===message.id&&sent.transfer_id===m.id&&!sent.retracted)
-          this.direct.remember(peer,message.id,m,j.snapshot.file,j.snapshot.hashes)
-        this.onSent(sent)
-      }else if(!j.task!.entry)throw Error('等待本机云盘密钥')
+      j.archived=true
+      this.onUpdate(j)
+      active(j,this.api)
+      if(!task.entry&&this.drive.ready){
+        task.entry=this.drive.pack(kind,m)
+      }
+      await this.checkpoint(j,'committing')
+      if(task.entry)await this.drive.save(m,kind,task.entry)
+      if(peer!==me)return this.send(j,t)
+      if(!task.entry)throw Error('等待本机云盘密钥')
     }else{
+      j.stage='verifying'
+      this.onUpdate(j)
       if(j.task!.driveItem){
         await this.drive.get(m.id)
       }else{
@@ -367,8 +506,7 @@ export class Files {
       }
       j.output=await this.assemble(m,kind,j)
     }
-    await this.cache.remove('jobs',m.id)
-    await this.cache.trim(m.id).catch(()=>{})
+    await this.clearLocal(m.id)
   }
   private async assemble(m:Manifest,kind:Kind,job:Job,verifyOnly=false){
     // No unverified file is handed to the OS. ZIP entries are streamed without

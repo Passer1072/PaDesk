@@ -11,6 +11,7 @@ const choose=async(p,button,file)=>{
 const close=async p=>action(p,'关闭').click()
 const through=async(p,button)=>{
   await action(p,button).click()
+  if(button==='确认发送')await action(p,'传输记录').first().click()
   await p.locator('.jobs .job').first().filter({hasText:/已归档/}).waitFor()
   await close(p)
 }

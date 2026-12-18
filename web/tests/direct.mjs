@@ -22,7 +22,8 @@ await fixture(async({open,code,password,events,stub})=>{
     await action(a,'确认发送').click()
     const card=b.locator('.history .fileCard').filter({hasText:name})
     await card.waitFor({timeout:20000})
-    await action(a,'关闭').click()
+    await a.locator('.history [data-mid] [data-file]').filter({hasText:name}).waitFor()
+    assert.equal(await a.locator('dialog[open]').count(),0)
     const before=[count('GET','/chunks/'),count('GET','/direct'),count('POST','/sessions')]
     stub.delay=340 // Leave time for ICE on slow CI machines while block zero comes from archive.
     stub.denyDirect=fail?3:0

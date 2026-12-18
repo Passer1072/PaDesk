@@ -8,7 +8,7 @@ const webkit=process.argv.includes('--webkit')
 const video=process.argv.includes('--video')
 assert(!webkit||!video,'The Windows WebKit harness has no WebRTC')
 assert(!process.env.PADESK_QA_MODE,'Do not mix native/wired fixtures with this loopback run')
-const suite=['shell','browser','help','layout','compact','history','transfer','quota','members','friends']
+const suite=['shell','browser','help','layout','compact','history','transfer','quota','members','friends','friend-files']
 if(!webkit)suite.push('voice','direct','no-http-fallback')
 if(video)suite.push('video')
 const failed=[]

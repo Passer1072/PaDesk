@@ -87,12 +87,18 @@ export function firstHost(pc:RTCPeerConnection,ms=30){
 }
 export class Archive {
   private fast=true
+  private fullNext=false
   private pc?:RTCPeerConnection
   private dc?:RTCDataChannel
   private chain=Promise.resolve()
+  private active?:{id:string;controller:AbortController}
   constructor(private api:Api) {
-    this.api.signal.addEventListener('abort',()=>this.close())
+    this.api.signal.addEventListener('abort',()=>{this.active?.controller.abort();this.close()})
     if(!allowHttpChunks)idleMedia(api)
+  }
+  get needsChannel(){return !allowHttpChunks&&this.dc?.readyState!=='open'}
+  cancel(id:string){
+    if(this.active?.id===id)this.active.controller.abort()
   }
   close(){
     this.dc?.close()
@@ -100,7 +106,8 @@ export class Archive {
     this.pc=undefined
     this.dc=undefined
   }
-  private async channel(){
+  private async channel(signal:AbortSignal){
+    signal.throwIfAborted()
     if(this.dc?.readyState==='open')return this.dc
     this.close()
     if(!window.RTCPeerConnection)throw Error('此浏览器无法建立 WebRTC 直连')
@@ -111,11 +118,17 @@ export class Archive {
     await pc.setLocalDescription(await pc.createOffer())
     let answer:ArchiveAnswer|undefined
     let complete=false
-    if(this.fast){
+    // After a failed trickle negotiation, a manual retry can try one complete
+    // offer and answer. Never replay file data or initiate a second session
+    // automatically on timeout.
+    const trickle=this.fast&&!this.fullNext
+    this.fullNext=false
+    if(trickle){
       await firstHost(pc)
       complete=String(pc.iceGatheringState)==='complete'
       try{
-        answer=await this.api.post<ArchiveAnswer>('/rtc/offer',{...pc.localDescription!.toJSON(),trickle:true},25000)
+        signal.throwIfAborted()
+        answer=await this.api.post<ArchiveAnswer>('/rtc/offer',{...pc.localDescription!.toJSON(),trickle:true},25000,signal)
       }catch(e){
         if(!(e instanceof ServiceError&&e.status===400))throw e
         this.fast=false
@@ -123,7 +136,8 @@ export class Archive {
     }
     if(!answer){
       await gather(pc)
-      answer=await this.api.post<ArchiveAnswer>('/rtc/offer',pc.localDescription!.toJSON(),25000)
+      signal.throwIfAborted()
+      answer=await this.api.post<ArchiveAnswer>('/rtc/offer',pc.localDescription!.toJSON(),25000,signal)
     }
     if(answer.type!=='answer'||typeof answer.sdp!=='string'||answer.sdp.length>65536||!answer.sdp.startsWith('v=0'))throw Error('PaCore 直连应答无效')
     if(this.pc!==pc||this.api.signal.aborted)throw new DOMException('已退出','AbortError')
@@ -131,15 +145,38 @@ export class Archive {
     // Try the usable local candidates immediately. Waiting for STUN on both
     // peers adds seconds even when they share a wired or Wi-Fi network.
     const sid=answer.sid
-    if(sid&&/^[a-f0-9]{64}$/.test(sid)&&(!complete||!answer.complete))
-      void this.finishIce(pc,dc,sid).catch(()=>{/* The initial candidates may already have connected. */})
-    await opened(dc)
+    const continuing=sid&&/^[a-f0-9]{64}$/.test(sid)&&(!complete||!answer.complete)
+    if(continuing)void this.finishIce(pc,dc,sid,signal).catch(()=>{/* Initial candidates may already work. */})
+    try{
+      await opened(dc,continuing?22000:15000)
+    }catch{
+      if(this.pc===pc&&trickle&&!signal.aborted)this.fullNext=true
+      throw Error('PaCore 已响应，但 WebRTC 文件通道未连通。可切换网络后继续传输。')
+    }
     return dc
   }
-  private async finishIce(pc:RTCPeerConnection,dc:RTCDataChannel,sid:string){
-    await gather(pc,7000)
+  private async finishIce(pc:RTCPeerConnection,dc:RTCDataChannel,sid:string,signal:AbortSignal){
+    // The bridge accepts a single ICE continuation. Share usable candidates
+    // promptly rather than waiting on unrelated interfaces. Even with no
+    // visible local candidate we need the bridge's final STUN candidates.
+    const ready=()=>pc.iceGatheringState==='complete'||dc.readyState!=='connecting'||
+      /^a=candidate:\S+ 1 udp \d+ \S+ \d+ typ srflx\b/im.test(pc.localDescription?.sdp??'')
+    if(!ready())await new Promise<void>(resolve=>{
+      const finish=()=>{
+        clearTimeout(timer)
+        pc.removeEventListener('icecandidate',check)
+        dc.removeEventListener('open',finish)
+        dc.removeEventListener('close',finish)
+        resolve()
+      }
+      const check=()=>{if(ready())finish()}
+      const timer=setTimeout(finish,4500)
+      pc.addEventListener('icecandidate',check)
+      dc.addEventListener('open',finish)
+      dc.addEventListener('close',finish)
+    })
     if(pc!==this.pc||dc.readyState!=='connecting'||this.api.signal.aborted)return
-    const update=await this.api.post<ArchiveAnswer>('/rtc/offer',{type:'ice',sid,sdp:pc.localDescription!.sdp},9000)
+    const update=await this.api.post<ArchiveAnswer>('/rtc/offer',{type:'ice',sid,sdp:pc.localDescription!.sdp},13000,signal)
     if(pc!==this.pc||update.type!=='ice'||update.sid!==sid||update.complete!==true||
       !Array.isArray(update.candidates)||update.candidates.length>64)return
     for(const c of update.candidates){
@@ -149,19 +186,24 @@ export class Archive {
       await pc.addIceCandidate({candidate:c.candidate,sdpMLineIndex:0}).catch(()=>{})
     }
   }
-  request(id:string,index:number,size:number,put?:Uint8Array){
+  request(id:string,index:number,size:number,put?:Uint8Array,progress?:(bytes:number)=>void){
     if(!validId(id)||!Number.isSafeInteger(index)||index<0||!Number.isSafeInteger(size)||size<40||size>chunkSize+40||put&&size!==put.length)
       throw Error('请求分块参数无效')
     const path='/transfers/'+id+'/chunks/'+index
     const work=this.chain.then(async()=>{
+      const controller=new AbortController()
+      this.active={id,controller}
+      const signal=controller.signal
       if(this.api.signal.aborted)throw new DOMException('已退出','AbortError')
       const sha=put?await pieceDigest(put):''
+      signal.throwIfAborted()
       if(this.api.signal.aborted)throw new DOMException('已退出','AbortError')
       if(allowHttpChunks){
+        progress?.(0)
         return this.api.response(path,put?{
-          method:'PUT',body:Uint8Array.from(put),
+          signal,method:'PUT',body:Uint8Array.from(put),
           headers:{'Content-Type':'application/octet-stream','X-Chunk-SHA256':sha}
-        }:{},async r=>{
+        }:{signal},async r=>{
           if(put){await r.arrayBuffer();return new Uint8Array()}
           const length=Number(r.headers.get('content-length')??size)
           if(length!==size)throw Error('分块长度不一致')
@@ -170,15 +212,22 @@ export class Archive {
           return box
         },90000)
       }
-      try{
-        const dc=await this.channel()
-        return await this.exchange(dc,path,size,sha,put)
-      }catch(e){this.close();throw e}
-    })
+      const transfer=async()=>{
+        const dc=await this.channel(signal)
+        signal.throwIfAborted()
+        progress?.(0)
+        return this.exchange(dc,path,size,sha,put,progress)
+      }
+      const cancelled=new Promise<never>((_,reject)=>{
+        signal.addEventListener('abort',()=>reject(new DOMException('已暂停','AbortError')),{once:true})
+      })
+      try{return await Promise.race([transfer(),cancelled])}
+      catch(e){this.close();throw e}
+    }).finally(()=>{this.active=undefined})
     this.chain=work.then(()=>{},()=>{})
     return work
   }
-  private exchange(dc:RTCDataChannel,path:string,size:number,sha:string,put?:Uint8Array){
+  private exchange(dc:RTCDataChannel,path:string,size:number,sha:string,put?:Uint8Array,progress?:(bytes:number)=>void){
     return new Promise<Uint8Array>((resolve,reject)=>{
       let pos=0,offset=0,hash='',finished=false
       const data=new Uint8Array(put?0:size)
@@ -191,7 +240,16 @@ export class Archive {
         else resolve(data)
       }
       const fault=()=>quit(Error('PaCore 直连已中断，请续传'))
-      const timer=setTimeout(fault,90000)
+      let timer=setTimeout(fault,90000),last=performance.now()
+      const moving=(bytes:number)=>{
+        const now=performance.now()
+        if(now-last<200)return
+        last=now
+        clearTimeout(timer);timer=setTimeout(fault,90000)
+        // Local buffering is not an ACK. Leave the final byte unconfirmed
+        // until the authenticated PUT result or verified download arrives.
+        progress?.(Math.max(0,Math.min(bytes,size-41)))
+      }
       dc.onerror=dc.onclose=fault
       dc.onmessage=event=>{
         try{
@@ -211,6 +269,7 @@ export class Archive {
           if(!hash||!(event.data instanceof ArrayBuffer)||!event.data.byteLength||event.data.byteLength>16384)throw Error()
           data.set(new Uint8Array(event.data),offset)
           offset+=event.data.byteLength
+          moving(offset)
           if(offset===size){
             // Refuse extra data while the native digest is in flight. A
             // late completion after close/timeout cannot fulfill the request.
@@ -227,6 +286,7 @@ export class Archive {
             dc.send(localView(put.subarray(pos,end)))
             pos=end
           }
+          if(put)moving(pos-dc.bufferedAmount)
         }catch{fault()}
       }
       dc.onbufferedamountlow=pump
