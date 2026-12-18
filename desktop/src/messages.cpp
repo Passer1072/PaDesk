@@ -1,0 +1,443 @@
+#include "desk.h"
+#ifdef PADESK_HAS_RTC
+#include "network/peerrelay.h"
+#endif
+#include <QDateTime>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonArray>
+
+namespace PaDesk {
+namespace {
+QString localTime(qint64 when) {
+    const auto point = QDateTime::fromSecsSinceEpoch(when);
+    return point.toString(point.date() == QDate::currentDate() ? "HH:mm" : "MM-dd HH:mm");
+}
+qint64 ordering(const QJsonObject &message) {
+    return message["created"].toInteger() * 1000000 + message["seq"].toInteger() % 1000000;
+}
+} // namespace
+
+void Desk::poll() {
+    if (!m_authenticated || m_eventPending || m_feedTimer.isActive() || !m_devicesReady) return;
+    if (!m_historyStarted) return conversations();
+    m_eventPending = true;
+    m_api.get(m_feed.begin(m_cursor), [this](Response response) {
+        m_eventPending = false;
+        if (!response.ok() || !response.json["events"].isArray()) {
+            if (m_authenticated && response.status != 401)
+                m_feedTimer.start(m_feed.onError(response.status));
+            return;
+        }
+        const auto events = response.json["events"].toArray();
+        bool changed = false, newMessages = false, chats = false, quota = false;
+        for (const auto &value : events) {
+            const auto event = value.toObject();
+            const auto kind = event["type"].toString(), id = event["id"].toString();
+            const auto peer = event["peer"].toString();
+            if (kind == "device") changed = true;
+            else if (kind == "quota" && id == m_deviceId && peer == m_deviceId) quota = true;
+            else if (kind == "signal" && isId(id)) emit signalReceived(event);
+            else if (kind == "message") {
+                chats = true;
+                if (peer == m_selectedDeviceId && !m_window.contains(id)) newMessages = true;
+                if (!validPeer(peer)) changed = true;
+            } else if ((kind == "read" || kind == "retract") && isId(id)) {
+                chats = true;
+#ifdef PADESK_HAS_RTC
+                if (kind == "retract") m_relay->withdrawn(id);
+#endif
+                if (m_window.contains(id)) {
+                    if (m_fetching.size() < 8) fetchMessage(id);
+                    else newMessages = true;
+                }
+            }
+        }
+        const qint64 cursor = response.json["cursor"].toInteger();
+        if (cursor > m_cursor) {
+            m_cursor = cursor;
+            if (!m_store.put("profile", "event_cursor", {{"cursor", cursor}})) return fail(m_store.lastError());
+        }
+        if (changed) fetchDevices();
+        if (quota) refreshLibrary();
+        if (newMessages) sync();
+        if (chats) conversations();
+        // Return to Qt before re-arming, including when draining a backlog.
+        const int delay = m_feed.onSuccess(int(events.size()));
+        if (delay >= 0 && m_authenticated) m_feedTimer.start(delay);
+    });
+}
+void Desk::fetchMessage(const QString &id) {
+    if (!isId(id) || m_fetching.contains(id) || m_fetching.size() >= 8) return;
+    m_fetching.insert(id);
+    m_api.get("/messages/" + id, [this, id](Response answer) {
+        m_fetching.remove(id);
+        if (answer.ok() && answer.json["id"] == id && ingest(answer.json))
+            if (!m_render.isActive()) m_render.start();
+    });
+}
+void Desk::cacheMessage(const QJsonObject &card) {
+    if (!card.isEmpty() && card["peer"] == m_selectedDeviceId)
+        m_window.insert(card["id"].toString(), card);
+}
+bool Desk::saveMessage(const QJsonObject &card) {
+    const auto id = card["id"].toString(), peer = card["peer"].toString();
+    if (!isId(id) || !isId(peer) || !m_store.put("message", id, card, peer, ordering(card))) return false;
+    cacheMessage(card);
+    return true;
+}
+void Desk::resetHistory() {
+    ++m_historyEpoch;
+    m_window.clear(); m_visible.clear(); m_search.clear();
+    m_thumbnails.clear();
+    m_syncPending = m_syncAgain = m_loadingOlderMessages = m_hasMoreMessages = false;
+    m_before = 0;
+    m_syncLimit = 40;
+    if (validPeer(m_selectedDeviceId)) {
+        // Only pending local cards are needed before the server's current window arrives.
+        for (const auto &row : m_store.list("message", m_selectedDeviceId, 40))
+            if (row["seq"].toInteger() == 0) cacheMessage(row);
+    }
+    renderMessages();
+    emit paginationChanged();
+    emit messagesChanged();
+    if (m_historyStarted) sync();
+}
+void Desk::sync(bool older) {
+    if (!m_authenticated || !m_historyStarted || !validPeer(m_selectedDeviceId)) return;
+    if (m_syncPending) { if (!older) m_syncAgain = true; return; }
+    if (older && (!m_hasMoreMessages || m_before <= 0)) return;
+    m_syncPending = true;
+    m_loadingOlderMessages = older;
+    emit paginationChanged();
+    const auto peer = m_selectedDeviceId;
+    const qint64 before = older ? m_before : 0;
+    const auto path = "/messages?peer=" + peer + "&before=" + QString::number(before) +
+                      "&limit=" + QString::number(m_syncLimit);
+    m_api.get(path, [this, peer, before, older, epoch = m_historyEpoch](Response answer) {
+        if (epoch != m_historyEpoch || peer != m_selectedDeviceId) return;
+        m_syncPending = m_loadingOlderMessages = false;
+        emit paginationChanged();
+        if (!answer.ok()) {
+            if (answer.status == 413 && m_syncLimit > 1) {
+                m_syncLimit = qMax(1, m_syncLimit / 2);
+                return sync(older);
+            }
+            // A network interruption may use only the latest cached window, never a full scan.
+            if (m_window.isEmpty() && !older) {
+                for (const auto &card : m_store.list("message", peer, 40)) cacheMessage(card);
+                renderMessages();
+            }
+            return fail(answer.error);
+        }
+        const auto batch = answer.json["messages"].toArray();
+        if (batch.size() > m_syncLimit || !answer.json["has_more"].isBool())
+            return fail(QStringLiteral("核心未提供有界的聊天分页。"));
+        qint64 oldest = 0, last = 0;
+        bool overlap = m_before == 0;
+        for (const auto &value : batch) {
+            const auto wire = value.toObject();
+            const auto seq = wire["seq"].toInteger();
+            const auto other = wire["from"] == m_deviceId ? wire["to"] : wire["from"];
+            if (seq <= last || (before && seq >= before) || other != peer || !isId(wire["id"].toString()))
+                return fail(QStringLiteral("核心聊天分页顺序或接收方不正确。"));
+            if (!oldest) oldest = seq;
+            last = seq;
+            overlap |= m_window.contains(wire["id"].toString());
+        }
+        if (!older && !overlap) {
+            m_window.removeIf([](auto it) { return it.value()["seq"].toInteger() > 0; });
+            m_before = 0;
+        }
+        for (const auto &value : batch) {
+            const auto wire = value.toObject();
+            if (!ingest(wire)) return fail(m_store.lastError());
+        }
+        if (older || !m_before || (oldest && oldest < m_before)) {
+            m_before = oldest;
+            m_hasMoreMessages = oldest > 0 && answer.json["has_more"].toBool();
+        }
+        if (!batch.isEmpty() && m_peers.contains(peer)) {
+            const auto &lastCard = m_window.value(batch.last().toObject()["id"].toString());
+            auto &device = m_peers[peer];
+            if (!lastCard.isEmpty() && last >= device["order"].toLongLong()) {
+                device["lastMessage"] = (lastCard["fileName"].toString().isEmpty() ? lastCard["text"].toString()
+                    : QStringLiteral("[附件] ") + lastCard["fileName"].toString()).left(120);
+                device["lastTime"] = lastCard["time"].toString();
+                device["order"] = last;
+                renderDevices();
+            }
+        }
+        renderMessages(); emit paginationChanged();
+        if (m_syncAgain) { m_syncAgain = false; sync(); }
+    });
+}
+
+// Message metadata stays small. Keys and potentially large manifests never cross the QML boundary.
+bool Desk::ingest(const QJsonObject &wire) {
+    const auto id = wire["id"].toString(), from = wire["from"].toString(), to = wire["to"].toString();
+    const bool mine = from == m_deviceId;
+    const auto peer = mine ? to : from;
+    if (!isId(id) || (!mine && to != m_deviceId) || !validPeer(peer) ||
+        !m_store.get("hidden", id).isEmpty()) return true;
+    const auto previous = m_store.get("message", id);
+    const bool retracted = wire["retracted"].toBool();
+    if (previous["retracted"].toBool() && !retracted) return true;
+    if (!previous.isEmpty() && (previous["peer"] != peer || previous["mine"].toBool() != mine)) return true;
+    const auto created = wire["created_at"].toInteger();
+    const auto transfer = wire["transfer_id"].toString();
+    QJsonObject message{{"id", id}, {"mine", mine}, {"peer", peer}, {"seq", wire["seq"]},
+        {"created", created}, {"time", localTime(created)}, {"type", "text"}, {"size", 0},
+        {"read", previous["read"].toBool() || wire["read_at"].toInteger() > 0},
+        {"retracted", retracted}, {"replyTo", ""}, {"replyText", ""}, {"fileName", ""},
+        {"transferId", ""}, {"localPath", ""}, {"state", mine ? "sent" : "received"}};
+    if (retracted) {
+        message["state"] = "retracted";
+        message["text"] = QStringLiteral("消息已撤回");
+        const auto job = m_tasks.value(previous["transferId"].toString());
+        if (job && !mine && job->state != "saved") {
+            if (job->stop) job->stop->store(true);
+            job->active = false; job->state = "canceled"; persist(job); schedule();
+        }
+        m_store.erase("detail", id);
+    } else {
+        const auto decrypted = m_identity.open(wire, m_keys.value(peer));
+        if (!decrypted) {
+            fail(decrypted.error);
+            return true; // Do not let a forged envelope block all subsequent mail.
+        }
+        const auto payload = decrypted.value;
+        const auto kind = payload["kind"].toString();
+        message["type"] = kind;
+        message["text"] = payload["text"].toString();
+        message["replyTo"] = payload["reply_to"].toString();
+        message["replyText"] = payload["quote"].toString().left(256);
+        if (kind != "text") {
+            const auto detail = payload["attachment"].toObject();
+            const auto manifest = Files::parse(detail);
+            if (!manifest || manifest.value.folder() != (kind == "folder")) {
+                fail(QStringLiteral("收到不安全或不完整的文件目录，已拒绝。"));
+                return true;
+            }
+            if (!m_store.put("detail", id, detail, peer)) return false;
+            const auto job = m_tasks.value(transfer);
+            message["fileName"] = manifest.value.name;
+            message["size"] = manifest.value.size;
+            message["transferId"] = transfer;
+            message["localPath"] = previous["localPath"].toString();
+            message["state"] = mine ? "hosted" : "received";
+            if (job && job->message == id) {
+                if (mine && job->direction == "upload" && job->state != "deleted") {
+                    job->state = "hosted"; job->committed = true; job->active = false;
+                    job->done = job->size; job->error.clear(); job->speed = 0;
+                    job->localPath = job->source; persist(job);
+                    m_store.erase("snapshot", transfer);
+                    m_store.erase("pending-entry", transfer);
+                    job->manifest = {};
+                    QTimer::singleShot(0, this, &Desk::schedule);
+                }
+                message["state"] = job->state;
+                message["localPath"] = job->localPath;
+            }
+            if (previous["state"] == "deleted" || m_deleted.contains(transfer) || !m_store.get("purged", transfer).isEmpty()) {
+                message["state"] = "deleted"; m_store.erase("detail", id);
+            }
+        }
+    }
+    if (!saveMessage(message)) return false;
+    if (mine) m_store.erase("outbox", id);
+    return true;
+}
+
+void Desk::renderMessages() {
+    QVariantList cards;
+    if (validPeer(m_selectedDeviceId)) {
+        auto rows = m_window.values();
+        std::sort(rows.begin(), rows.end(), [](const QJsonObject &left, const QJsonObject &right) {
+            const qint64 a = left["seq"].toInteger(), b = right["seq"].toInteger();
+            if (a && b) return a < b;
+            if (bool(a) != bool(b)) return a != 0;
+            if (left["created"] != right["created"]) return ordering(left) < ordering(right);
+            return left["id"].toString() < right["id"].toString();
+        });
+        const auto needle = m_search.trimmed();
+        for (const auto &r : std::as_const(rows)) {
+            if (!needle.isEmpty() && !r["text"].toString().contains(needle, Qt::CaseInsensitive) &&
+                !r["fileName"].toString().contains(needle, Qt::CaseInsensitive)) continue;
+            auto card = r.toVariantMap();
+            const auto id = r["id"].toString();
+            const auto job = m_tasks.value(r["transferId"].toString());
+            const auto size = r["size"].toInteger();
+            card["sizeText"] = Files::prettySize(size);
+            card["progress"] = 0.0;
+            card["speedText"] = "";
+            card["error"] = "";
+            if (job && !job->drive && job->message == id && !r["retracted"].toBool()) {
+                card["state"] = job->state;
+                card["localPath"] = job->localPath;
+                card["progress"] = size ? double(job->done) / double(size) : (job->committed ? 1.0 : 0.0);
+                card["speedText"] = job->speed > 0 ? Files::prettySize(qint64(job->speed)) + "/s" : QString{};
+                card["error"] = job->error;
+            }
+            const auto path = card["localPath"].toString();
+            if (!path.isEmpty() && !QFileInfo::exists(path)) card["localPath"] = "";
+            card["thumbnailUrl"] = m_thumbnails.value(id);
+            if (card["type"] == "image" && !path.isEmpty()) loadThumbnail(id, path);
+            cards.append(card);
+        }
+    }
+    if (cards != m_messages) { m_messages = std::move(cards); emit messagesChanged(); }
+}
+void Desk::markVisibleMessages(const QVariantList &ids) {
+    m_visible.clear();
+    for (const auto &v : ids) {
+        const auto id = v.toString();
+        if (m_visible.size() >= 40) break;
+        if (m_window.contains(id)) m_visible.insert(id);
+    }
+    markRead();
+}
+void Desk::markRead() {
+    if (!m_authenticated || QGuiApplication::applicationState() != Qt::ApplicationActive ||
+        !validPeer(m_selectedDeviceId) || m_visible.isEmpty() || !m_readPending.isEmpty()) return;
+    QJsonArray ids;
+    for (const auto &id : std::as_const(m_visible)) {
+        const auto row = m_window.value(id);
+        if (!row.isEmpty() && !row["mine"].toBool() && !row["read"].toBool() &&
+            !row["retracted"].toBool() && row["seq"].toInteger() > 0 && row["peer"] == m_selectedDeviceId) {
+            ids.append(id); m_readPending.insert(id);
+        }
+    }
+    if (ids.isEmpty()) return;
+    m_api.post("/messages/read", {{"ids", ids}}, [this, ids](Response r) {
+        m_readPending.clear();
+        if (!r.ok()) return;
+        for (const auto &value : ids) {
+            auto row = m_store.get("message", value.toString());
+            if (row.isEmpty()) continue;
+            row["read"] = true; saveMessage(row);
+        }
+        renderMessages(); conversations(); markRead();
+    });
+}
+void Desk::searchMessages(const QString &needle) {
+    m_search = needle; renderMessages();
+}
+void Desk::loadOlderMessages() { sync(true); }
+
+void Desk::loadThumbnail(const QString &id, const QString &path) {
+    if (m_thumbnails.contains(id) || m_thumbnailPending.contains(id) || m_thumbnailPending.size() >= 4) return;
+    m_thumbnailPending.insert(id);
+    worker([path] { return Files::thumbnail(path); }, [this, id, epoch = m_historyEpoch](QString data) {
+        m_thumbnailPending.remove(id);
+        if (epoch != m_historyEpoch) return;
+        m_thumbnails.insert(id, data);
+        if (!m_render.isActive()) m_render.start();
+    });
+}
+bool Desk::sendText(const QString &text) { return textTo(m_selectedDeviceId, text); }
+bool Desk::reply(const QString &id, const QString &text) { return textTo(m_selectedDeviceId, text, id); }
+bool Desk::textTo(const QString &peer, const QString &text, const QString &replyTo) {
+    if (!validPeer(peer)) { fail(QStringLiteral("请选择已授权的接收设备。")); return false; }
+    if (text.trimmed().isEmpty()) return false;
+    if (text.toUtf8().size() > 1024 * 1024) { fail(QStringLiteral("文字过长，请作为文件发送。")); return false; }
+    QJsonObject payload{{"v", 1}, {"id", newId()}, {"from", m_deviceId}, {"to", peer}, {"kind", "text"}, {"text", text}};
+    if (!replyTo.isEmpty()) {
+        const auto cited = m_store.get("message", replyTo);
+        if (cited.isEmpty() || cited["peer"] != peer || cited["retracted"].toBool())
+            { fail(QStringLiteral("无法引用该消息。")); return false; }
+        payload["reply_to"] = replyTo;
+        payload["quote"] = (cited["type"] == "text" ? cited["text"] : cited["fileName"]).toString().left(256);
+    }
+    if (!enqueue(payload)) return false;
+    renderMessages();
+    return true;
+}
+bool Desk::enqueue(const QJsonObject &payload) {
+    const auto id = payload["id"].toString(), peer = payload["to"].toString();
+    if (!isId(id) || !validPeer(peer)) { fail(QStringLiteral("接收设备已不可用。")); return false; }
+    const auto sealed = m_identity.seal(payload, m_keys.value(peer));
+    if (!sealed) { fail(sealed.error); return false; }
+    QJsonObject wire{{"id", id}, {"to", peer}, {"body", QString::fromLatin1(sealed.value)}};
+    const auto transfer = payload["attachment"].toObject()["id"].toString();
+    if (!transfer.isEmpty()) wire["transfer_id"] = transfer;
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    if (!m_store.put("outbox", id, wire, peer, now)) { fail(m_store.lastError()); return false; }
+    if (transfer.isEmpty()) {
+        QJsonObject card{{"id", id}, {"mine", true}, {"peer", peer}, {"type", "text"},
+            {"text", payload["text"]}, {"created", now}, {"time", localTime(now)}, {"state", "sending"},
+            {"fileName", ""}, {"size", 0}, {"transferId", ""}, {"localPath", ""},
+            {"replyTo", payload["reply_to"].toString()}, {"replyText", payload["quote"].toString()},
+            {"read", false}, {"retracted", false}};
+        if (!saveMessage(card)) { fail(m_store.lastError()); return false; }
+    }
+    submitMessage(id);
+    return true;
+}
+void Desk::submitMessage(const QString &id) {
+    if (m_sending.contains(id)) return;
+    const auto wire = m_store.get("outbox", id);
+    const auto peer = wire["to"].toString(), transfer = wire["transfer_id"].toString();
+    if (wire.isEmpty() || !validPeer(peer)) return;
+    m_sending.insert(id);
+    m_api.post("/messages", wire, [this, id, peer, transfer](Response response) {
+        m_sending.remove(id);
+        const auto job = m_tasks.value(transfer);
+        if (!response.ok() || response.json["id"] != id || response.json["to"] != peer ||
+            response.json["from"] != m_deviceId || !ingest(response.json)) {
+            const auto error = response.error.isEmpty() ? QStringLiteral("未能验证核心回执。") : response.error;
+            if (job) transferError(job, error, response.retryable());
+            else {
+                auto card = m_store.get("message", id);
+                if (!card.isEmpty() && card["seq"].toInteger() == 0) {
+                    card["state"] = "failed";
+                    saveMessage(card);
+                }
+                fail(error);
+            }
+        } else {
+            conversations();
+            if (job) refreshLibrary();
+        }
+        renderMessages(); renderTransfers();
+    });
+}
+void Desk::restoreOutbox() {
+    for (const auto &wire : m_store.list("outbox", {}, 12)) {
+        const auto id = wire["id"].toString();
+        if (wire["transfer_id"].toString().isEmpty() && m_store.get("message", id)["state"] == "sending")
+            submitMessage(id);
+    }
+}
+void Desk::retryMessage(const QString &id) {
+    const auto card = m_store.get("message", id);
+    if (card["state"] == "failed" && card["type"] == "text" && card["mine"].toBool()) submitMessage(id);
+}
+void Desk::forward(const QString &id, const QString &peer) {
+    if (!validPeer(peer)) return fail(QStringLiteral("请先选择转发目标。"));
+    const auto card = m_store.get("message", id);
+    if (card.isEmpty() || card["retracted"].toBool()) return fail(QStringLiteral("该消息已不可转发。"));
+    if (card["type"] == "text") { textTo(peer, card["text"].toString()); return; }
+    const auto path = card["localPath"].toString();
+    if (!Files::safeSource(path)) return fail(QStringLiteral("请先将文件下载到本机。"));
+    startUpload(peer, path, card["type"].toString());
+}
+void Desk::deleteLocal(const QString &id) {
+    const auto card = m_store.get("message", id);
+    if (card.isEmpty()) return;
+    const auto task = m_tasks.value(card["transferId"].toString());
+    if (m_sending.contains(id) || (task && task->active)) return fail(QStringLiteral("传输进行中，请先取消任务。"));
+    if (!m_store.put("hidden", id, {{"at", QDateTime::currentSecsSinceEpoch()}})) return fail(m_store.lastError());
+    for (const auto *kind : {"outbox", "detail", "message"}) m_store.erase(kind, id);
+    m_thumbnails.remove(id); m_window.remove(id);
+    renderMessages(); conversations();
+}
+void Desk::retract(const QString &id) {
+    if (!isId(id) || !m_store.get("message", id)["mine"].toBool()) return;
+    m_api.post("/messages/" + id + "/retract", {}, [this, id](Response r) {
+        if (!r.ok()) return fail(r.error);
+        fetchMessage(id); conversations();
+    });
+}
+} // namespace PaDesk
+

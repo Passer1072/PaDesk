@@ -1,0 +1,187 @@
+cmake_minimum_required(VERSION 3.24)
+project(PaDesk VERSION 0.2.4 LANGUAGES CXX)
+include(CTest)
+include(GNUInstallDirs)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Network Sql Concurrent Widgets Qml Quick QuickControls2 Svg Multimedia)
+qt_standard_project_setup(REQUIRES 6.6)
+set(SODIUM_ROOT "" CACHE PATH "Root of a libsodium development package")
+set(PADESK_PUBLIC_URL "" CACHE STRING "Optional trusted PaCore HTTPS origin")
+set(PADESK_LAN_URL "" CACHE STRING "Optional pinned wired HTTPS origin")
+set(PADESK_WIFI_URL "" CACHE STRING "Optional pinned wireless HTTPS origin")
+set(PADESK_KNOWN_HOSTS_FILE "" CACHE FILEPATH "Optional single trusted PaCore Ed25519 known_hosts entry")
+option(PADESK_LOCAL_BOOTSTRAP "Enable locally provisioned first-owner registration for trusted presets" OFF)
+set(PADESK_LAB_LOCAL_IPV4 "" CACHE STRING "Optional isolated test client IPv4 address")
+set(PADESK_LAB_PEER_IPV4 "" CACHE STRING "Optional isolated test peer IPv4 address")
+set(PADESK_LAN_CERT_SHA256 "" CACHE STRING "SHA-256 of the approved LAN server certificate (hexadecimal)")
+foreach(_origin IN ITEMS PADESK_PUBLIC_URL PADESK_LAN_URL PADESK_WIFI_URL)
+    if(NOT "${${_origin}}" STREQUAL "")
+        if(NOT "${${_origin}}" MATCHES "^https://[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[1-9][0-9]*)?$")
+            message(FATAL_ERROR "${_origin} must be an HTTPS origin without a path or trailing slash")
+        endif()
+        if(CMAKE_MATCH_2 AND CMAKE_MATCH_2 MATCHES "^:([0-9]+)$")
+            if(CMAKE_MATCH_1 GREATER 65535)
+                message(FATAL_ERROR "Invalid port in ${_origin}")
+            endif()
+        endif()
+    endif()
+endforeach()
+if((PADESK_LAN_URL OR PADESK_WIFI_URL) AND NOT PADESK_LAN_CERT_SHA256)
+    message(FATAL_ERROR "LAN presets require PADESK_LAN_CERT_SHA256")
+endif()
+if((PADESK_LAN_URL OR PADESK_WIFI_URL OR PADESK_KNOWN_HOSTS_FILE OR PADESK_LOCAL_BOOTSTRAP) AND NOT PADESK_PUBLIC_URL)
+    message(FATAL_ERROR "Private build options require PADESK_PUBLIC_URL")
+endif()
+foreach(_addr IN ITEMS PADESK_LAB_LOCAL_IPV4 PADESK_LAB_PEER_IPV4)
+    if(NOT "${${_addr}}" STREQUAL "" AND NOT "${${_addr}}" MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$")
+        message(FATAL_ERROR "Invalid IPv4 literal in ${_addr}")
+    endif()
+endforeach()
+if(PADESK_LAN_CERT_SHA256)
+    string(REPLACE ":" "" PADESK_LAN_CERT_SHA256 "${PADESK_LAN_CERT_SHA256}")
+    string(LENGTH "${PADESK_LAN_CERT_SHA256}" _pin_length)
+    if(NOT _pin_length EQUAL 64 OR NOT PADESK_LAN_CERT_SHA256 MATCHES "^[a-fA-F0-9]+$")
+        message(FATAL_ERROR "PADESK_LAN_CERT_SHA256 must contain 64 hexadecimal digits")
+    endif()
+endif()
+
+find_path(SODIUM_INCLUDE_DIR sodium.h HINTS "${SODIUM_ROOT}" PATH_SUFFIXES include)
+find_library(SODIUM_LIBRARY NAMES sodium libsodium HINTS "${SODIUM_ROOT}"
+    PATH_SUFFIXES lib x64/Release/v143/dynamic x64/Release/v145/dynamic x64/Release/v143/static)
+if(NOT SODIUM_INCLUDE_DIR OR NOT SODIUM_LIBRARY)
+    message(FATAL_ERROR "Install libsodium-dev, set SODIUM_ROOT, or supply SODIUM_INCLUDE_DIR and SODIUM_LIBRARY")
+endif()
+add_library(sodium_external UNKNOWN IMPORTED)
+set_target_properties(sodium_external PROPERTIES IMPORTED_LOCATION "${SODIUM_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${SODIUM_INCLUDE_DIR}")
+if(WIN32)
+    if(SODIUM_LIBRARY MATCHES "/static/")
+        set_property(TARGET sodium_external PROPERTY INTERFACE_COMPILE_DEFINITIONS SODIUM_STATIC)
+    else()
+        get_filename_component(_sodium_dir "${SODIUM_LIBRARY}" DIRECTORY)
+        find_file(SODIUM_DLL NAMES libsodium.dll HINTS "${_sodium_dir}" "${SODIUM_ROOT}/bin" REQUIRED)
+    endif()
+endif()
+
+function(padesk_target target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8 /MP4 /W4 /permissive- /Zc:__cplusplus)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if(WIN32 AND SODIUM_DLL AND NOT "${target}" STREQUAL "deskcore")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SODIUM_DLL}" "$<TARGET_FILE_DIR:${target}>")
+    endif()
+endfunction()
+
+add_library(deskcore STATIC
+    src/crypto.cpp src/crypto.h
+    src/files.cpp src/files.h
+    src/store.cpp src/store.h
+    src/api.cpp src/api.h
+    src/desk.cpp src/desk.h
+    src/transfers.cpp src/messages.cpp src/media.cpp src/drive.cpp src/library.cpp src/quota.cpp
+    src/remote.cpp src/remote.h src/remote_video.cpp
+    src/video.cpp src/video.h
+    src/remoteprotocol.cpp src/remoteprotocol.h
+    src/remotetransport.cpp src/remotetransport.h
+    src/remotehost.cpp src/remotehost.h
+)
+target_include_directories(deskcore PUBLIC src)
+target_compile_definitions(deskcore PRIVATE
+    PADESK_PUBLIC_URL="${PADESK_PUBLIC_URL}"
+    PADESK_LAN_URL="${PADESK_LAN_URL}"
+    PADESK_WIFI_URL="${PADESK_WIFI_URL}"
+    PADESK_LAN_CERT_SHA256="${PADESK_LAN_CERT_SHA256}"
+    PADESK_LOCAL_BOOTSTRAP=$<BOOL:${PADESK_LOCAL_BOOTSTRAP}>)
+target_link_libraries(deskcore PUBLIC Qt6::Core Qt6::Network Qt6::Sql Qt6::Concurrent
+    Qt6::Gui Qt6::Widgets Qt6::Multimedia Qt6::Quick sodium_external)
+if(WIN32)
+    find_package(Qt6 6.6 REQUIRED COMPONENTS WebSockets)
+    set(_core_key "")
+    if(PADESK_KNOWN_HOSTS_FILE)
+        file(STRINGS "${PADESK_KNOWN_HOSTS_FILE}" _host_line)
+        if(NOT _host_line MATCHES "^[a-zA-Z0-9.-]+ ssh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[a-zA-Z0-9+/]+)$")
+            message(FATAL_ERROR "Expected a single PaCore Ed25519 known_hosts entry")
+        endif()
+        set(_core_key "${CMAKE_MATCH_1}")
+        string(LENGTH "${_core_key}" _key_length)
+        if(NOT _key_length EQUAL 68)
+            message(FATAL_ERROR "Invalid PaCore Ed25519 host key length")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PADESK_KNOWN_HOSTS_FILE}")
+    endif()
+    target_compile_definitions(deskcore PRIVATE PADESK_CORE_HOST_KEY="${_core_key}")
+    target_sources(deskcore PRIVATE src/terminal.cpp src/terminal.h)
+    target_link_libraries(deskcore PUBLIC Qt6::WebSockets PRIVATE iphlpapi)
+    target_link_libraries(deskcore PRIVATE crypt32 d3d11 dxgi wtsapi32 user32 gdi32 advapi32)
+    option(PADESK_MF "Enable low-latency native H.264 and D3D11 video processing" ON)
+    if(PADESK_MF)
+        target_sources(deskcore PRIVATE src/video_mf.cpp src/video_d3d11.inl)
+        target_compile_definitions(deskcore PUBLIC PADESK_HAS_MF=1)
+        target_link_libraries(deskcore PRIVATE mfplat mfuuid wmcodecdspuuid uuid ole32 oleaut32)
+        if(MSVC)
+            target_link_libraries(deskcore PRIVATE delayimp)
+            target_link_options(deskcore INTERFACE /DELAYLOAD:mfplat.dll)
+        endif()
+    endif()
+endif()
+padesk_target(deskcore)
+
+file(GLOB_RECURSE DESK_RESOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.qml" "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/qml/qmldir")
+# Older private checkouts may still have deployment data in assets/.
+list(APPEND DESK_RESOURCES "${CMAKE_CURRENT_SOURCE_DIR}/assets/harbor.svg"
+                          "${CMAKE_CURRENT_SOURCE_DIR}/assets/padesk.svg")
+qt_add_executable(PaDesk WIN32 src/main.cpp)
+target_compile_definitions(PaDesk PRIVATE PADESK_VERSION="${PROJECT_VERSION}")
+if(WIN32)
+    configure_file(windows/padesk.rc.in "${CMAKE_CURRENT_BINARY_DIR}/padesk.rc" @ONLY)
+    target_sources(PaDesk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/padesk.rc")
+endif()
+qt_add_resources(PaDesk "ui" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${DESK_RESOURCES})
+target_link_libraries(PaDesk PRIVATE deskcore Qt6::Quick Qt6::Qml Qt6::QuickControls2 Qt6::Svg)
+padesk_target(PaDesk)
+install(TARGETS PaDesk RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(WIN32 AND SODIUM_DLL)
+    install(FILES "${SODIUM_DLL}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    if(WIN32)
+        add_executable(terminal_wire EXCLUDE_FROM_ALL tests/terminal_wire.cpp)
+        target_link_libraries(terminal_wire PRIVATE deskcore)
+        target_compile_definitions(terminal_wire PRIVATE PADESK_LAN_CERT_SHA256="${PADESK_LAN_CERT_SHA256}"
+            PADESK_LAB_PEER_IPV4="${PADESK_LAB_PEER_IPV4}")
+        padesk_target(terminal_wire)
+    endif()
+    if(WIN32 AND PADESK_MF)
+        add_executable(video_bench tests/test_video.cpp)
+        target_link_libraries(video_bench PRIVATE deskcore)
+        padesk_target(video_bench)
+        add_test(NAME video_synthetic COMMAND video_bench)
+        set_tests_properties(video_synthetic PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90 ENVIRONMENT "QT_FORCE_STDERR_LOGGING=1")
+    endif()
+    add_executable(desk_tests tests/test_desktop.cpp)
+    qt_add_resources(desk_tests "test_ui" PREFIX "/" BASE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${DESK_RESOURCES})
+    target_link_libraries(desk_tests PRIVATE deskcore Qt6::Test Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Svg)
+    padesk_target(desk_tests)
+    add_test(NAME desktop_contract COMMAND desk_tests)
+    set_tests_properties(desktop_contract PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QT_QUICK_CONTROLS_STYLE=Basic" TIMEOUT 180)
+endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/rtc.cmake" OPTIONAL)
+include("${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/network.cmake" OPTIONAL)
+
+
+
+

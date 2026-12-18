@@ -1,0 +1,128 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
+import "theme"
+
+Rectangle {
+    id: card
+    required property var host
+    required property var message
+    readonly property var task: host.byTransferId(message.transferId)
+    readonly property string transferState: task.state || message.state || ""
+    readonly property bool running: Theme.running(transferState)
+    readonly property bool ongoing: running || transferState === "paused"
+    readonly property bool voice: message.type === "voice" && !!message.localPath && desk.audioAvailable
+    readonly property bool canDownload: !message.localPath && (transferState === "received" || (task.direction === "download" && transferState === "canceled"))
+    readonly property bool saved: !!message.localPath && !running
+    readonly property bool narrow: width < 295
+    readonly property real done: Theme.percent(task.progress ?? message.progress)
+    readonly property string thumb: String(message.thumbnailUrl || "")
+    readonly property bool hasImage: Theme.isThumbnail(thumb) && Theme.fileIcon(message) === "image"
+    height: lines.implicitHeight + (narrow ? 20 : 25)
+    color: Theme.panel
+    radius: Theme.rail ? 10 : 14
+    border.color: Theme.line
+    Rectangle {
+        visible: Theme.study
+        width: 3
+        x: 1; y: 6; height: parent.height - 12
+        radius: 2; color: Theme.accent
+    }
+    ColumnLayout {
+        id: lines
+        anchors.centerIn: parent
+        width: parent.width - (card.narrow ? 20 : 27)
+        spacing: 10
+        AbstractButton {
+            visible: card.hasImage
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(184, Math.round(parent.width * 0.59))
+            Accessible.name: "图片操作 " + card.message.fileName
+            background: FileGlyph { file: card.message; preview: true }
+            onClicked: card.host.messageMenu(card.message)
+            HoverHandler { cursorShape: Qt.PointingHandCursor }
+        }
+        RowLayout {
+            spacing: card.narrow ? 6 : 10
+            Layout.fillWidth: true
+            FileGlyph {
+                visible: !card.hasImage && card.width > 231
+                file: card.message
+                Layout.preferredHeight: card.narrow ? 33 : 41
+                Layout.preferredWidth: card.narrow ? 33 : 41
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 18
+                spacing: 3
+                Ink {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 12
+                    text: card.message.fileName || "附件"
+                    elide: Text.ElideMiddle
+                    font.pixelSize: card.narrow ? 13 : 14
+                    font.weight: Font.DemiBold
+                    HoverHandler { id: fileHover }
+                    Hint { show: fileHover.hovered; text: card.message.fileName || "" }
+                }
+                Ink {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 15
+                    font.pixelSize: 12; color: Theme.muted
+                    text: (card.message.type === "voice" ? "语音" : Theme.fileKind(card.message)) + (card.message.sizeText ? " · " + card.message.sizeText : "")
+                }
+            }
+            ActionButton {
+                objectName: "download_" + card.message.id
+                visible: card.canDownload
+                glyph: "download"; kind: "soft"; hint: "下载并保存"
+                extent: 35; iconSize: 17; roundness: 18
+                onClicked: desk.download(card.message.id)
+            }
+            ActionButton {
+                visible: card.saved && card.voice
+                glyph: desk.playingId === card.message.id ? "pause" : "play"
+                hint: desk.playingId === card.message.id ? "停止播放" : "播放语音"
+                kind: "soft"; extent: 35; roundness: 18
+                onClicked: desk.playVoice(card.message.id)
+            }
+            ActionButton {
+                visible: card.saved && !card.voice
+                glyph: "folder"; kind: "soft"; hint: "在文件夹中显示"
+                extent: 35; iconSize: 17; roundness: 18
+                onClicked: desk.revealFile(card.message.id)
+            }
+            TransferControls {
+                visible: !!card.task.id && (active || canResume)
+                host: card.host
+                task: card.task
+            }
+            ActionButton {
+                objectName: "more_" + card.message.id
+                glyph: "more"; hint: "文件操作"
+                extent: 29; iconSize: 16
+                onClicked: card.host.messageMenu(card.message)
+            }
+        }
+        Meter { visible: card.ongoing; Layout.fillWidth: true; progress: card.done }
+        RowLayout {
+            Layout.fillWidth: true
+            Ink {
+                Layout.fillWidth: true
+                text: card.transferState === "hosted" ? "已归档"
+                      : card.transferState === "deleted" ? "核心副本已删除"
+                      : card.canDownload ? "可下载至本机"
+                      : Theme.stateText(card.transferState) + (card.ongoing ? " · " + Math.floor(card.done * 100) + "%" : "")
+                color: card.transferState === "failed" ? Theme.bad : card.transferState === "deleted" ? Theme.muted : Theme.accent
+                font.pixelSize: 12
+                font.weight: Font.Medium
+            }
+            Ink {
+                visible: card.running && !!card.task.speedText
+                color: Theme.muted; font.pixelSize: 12
+                text: card.task.speedText || ""
+            }
+        }
+    }
+    TapHandler { acceptedButtons: Qt.RightButton; onTapped: card.host.messageMenu(card.message) }
+}

@@ -1,0 +1,32 @@
+{
+  "name": "padesk-web",
+  "version": "0.2.4",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build && node scripts/sw.mjs",
+    "build:public": "tsc --noEmit && vite build --mode public-release && node scripts/sw.mjs --public",
+    "build:lan": "tsc --noEmit && vite build --mode private-lan && node scripts/sw.mjs --lan",
+    "test:policy": "node tests/archive-policy.mjs",
+    "test": "node tests/browser.mjs",
+    "test:ui": "node tests/run.mjs",
+    "test:webkit": "node tests/run.mjs --webkit",
+    "test:all": "node tests/run.mjs --video",
+    "dev": "vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.5.0",
+    "fflate": "0.8.4",
+    "libsodium-wrappers-sumo": "0.8.4",
+    "lucide": "1.94.0"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.4"
+  }
+}
+
+
+
